@@ -1,461 +1,983 @@
-﻿import React, { useEffect, useState } from 'react'
-import Tesseract from 'tesseract.js'
+import { useState, useEffect, useCallback } from 'react';
+import Tesseract from 'tesseract.js';
+import {
+  FUZZY_THRESHOLD,
+  similarity,
+  matchTokenWithItem,
+  calculateDistanceKm,
+  formatDistance
+} from './utils/fuzzy';
+import {
+  INITIAL_SHOPKEEPER_ITEMS,
+  INITIAL_KHATA_CUSTOMERS,
+  BASE_STORES
+} from './data/stores';
+import { supabase } from './lib/supabase';
 
-const initialStores = [
-  { id: 1, name: 'Krishna Kirana Store', items: ['milk', 'bread', 'sugar', 'rice', 'tea', 'oil'], address: 'GIDC Road, Vadodara', lat: 22.3072, lng: 73.1812 },
-  { id: 2, name: 'Sai Provision General Mart', items: ['biscuit', 'milk', 'tea powder', 'oil', 'soap'], address: 'Main Market, Vadodara', lat: 22.3106, lng: 73.1924 },
-  { id: 3, name: 'Rudra Daily Essentials', items: ['milk', 'rice', 'tea', 'oil', 'soap'], address: 'Station Road, Vadodara', lat: 22.3023, lng: 73.1731 },
-  { id: 4, name: 'Maa Durga Kirana', items: ['flour', 'sugar', 'salt', 'tea', 'oil', 'rice'], address: 'Shivaji Chowk, Vadodara', lat: 22.3088, lng: 73.1784 },
-  { id: 5, name: 'Shree Ganesh Provision', items: ['bread', 'butter', 'cheese', 'jam', 'milk', 'curd'], address: 'Subhanpura Road, Vadodara', lat: 22.2961, lng: 73.1990 }
-]
+const MY_STORE_ID = 3; // Rudra Daily Essentials
 
-const defaultKeywords = ['milk', 'bread', 'sugar', 'rice', 'tea', 'oil', 'biscuit', 'soap', 'shampoo', 'maggi']
+function App() {
+  const [view, setView] = useState('home');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedArea, setSelectedArea] = useState('All');
+  const [inStockOnly, setInStockOnly] = useState(false);
 
-export default function App() {
-  const [view, setView] = useState('home')
-  const [darkMode, setDarkMode] = useState(() => {
-    if (typeof window === 'undefined') return false
-    return window.localStorage.getItem('theme') === 'dark'
-  })
-  const [searchQuery, setSearchQuery] = useState('')
-  const [shopkeeperItems, setShopkeeperItems] = useState(['Milk', 'Bread', 'Sugar', 'Eggs', 'Rice'])
-  const [newItemInput, setNewItemInput] = useState('')
-  const [ocrLoading, setOcrLoading] = useState(false)
-  const [isListening, setIsListening] = useState(false)
-  const [showOcrSuggestions, setShowOcrSuggestions] = useState(false)
-  const [rawOcrText, setRawOcrText] = useState('')
-  const [userCoords, setUserCoords] = useState(null)
-  const [gpsError, setGpsError] = useState(null)
-  const [khataCustomers, setKhataCustomers] = useState([
-    { id: '1', name: 'Ramesh Bhai', phone: '9876543210', balance: 1500 },
-    { id: '2', name: 'Suresh Patel', phone: '9876543211', balance: 450 },
-    { id: '3', name: 'Amit Shah', phone: '9876543212', balance: 2300 }
-  ])
-  const [newCustomerName, setNewCustomerName] = useState('')
-  const [newCustomerPhone, setNewCustomerPhone] = useState('')
-  const [transactionAmount, setTransactionAmount] = useState('')
-  const [selectedCustomerId, setSelectedCustomerId] = useState('')
+  // Cloud & GPS & Cart states
+  const [dbConnected, setDbConnected] = useState(false);
+  const [dbLoading, setDbLoading] = useState(Boolean(supabase));
+  const [remoteStores, setRemoteStores] = useState([]);
+  const [userCoords, setUserCoords] = useState(null);
+  const [gpsLoading, setGpsLoading] = useState(false);
+  const [cart, setCart] = useState({});
 
-  useEffect(() => {
-    if (typeof window === 'undefined') return
-    const root = window.document.documentElement
-    if (darkMode) {
-      root.classList.add('dark')
-      window.localStorage.setItem('theme', 'dark')
-    } else {
-      root.classList.remove('dark')
-      window.localStorage.setItem('theme', 'light')
+  // Shopkeeper Inventory
+  const [shopkeeperItems, setShopkeeperItems] = useState(() => {
+    const saved = localStorage.getItem('ldf_shop_items');
+    return saved ? JSON.parse(saved) : INITIAL_SHOPKEEPER_ITEMS;
+  });
+  const [newItemInput, setNewItemInput] = useState('');
+  const [newItemPrice, setNewItemPrice] = useState('');
+  const [newItemUnit, setNewItemUnit] = useState('1kg');
+
+  // Khata Ledger
+  const [khataCustomers, setKhataCustomers] = useState(() => {
+    const saved = localStorage.getItem('ldf_khata_customers');
+    return saved ? JSON.parse(saved) : INITIAL_KHATA_CUSTOMERS;
+  });
+  const [newCustomerName, setNewCustomerName] = useState('');
+  const [newCustomerPhone, setNewCustomerPhone] = useState('');
+  const [transactionAmount, setTransactionAmount] = useState('');
+  const [selectedCustomerId, setSelectedCustomerId] = useState('');
+
+  // AI OCR & Voice States
+  const [ocrLoading, setOcrLoading] = useState(false);
+  const [ocrText, setOcrText] = useState('');
+  const [ocrRawTokens, setOcrRawTokens] = useState([]);
+  const [ocrTokens, setOcrTokens] = useState([]);
+  const [ocrCorrections, setOcrCorrections] = useState({});
+  const [ocrEditableTokens, setOcrEditableTokens] = useState([]);
+  const [ocrConfirmed, setOcrConfirmed] = useState(false);
+  const [isListening, setIsListening] = useState(false);
+  const [searchMode, setSearchMode] = useState('or');
+
+  const speechSupported =
+    typeof window !== 'undefined' &&
+    !!(window.SpeechRecognition || window.webkitSpeechRecognition);
+
+  // Fetch Live Data from Supabase
+  const fetchSupabaseData = useCallback(async () => {
+    if (!supabase) {
+      return;
     }
-  }, [darkMode])
+    try {
+      const [{ data: storesData, error: sErr }, { data: itemsData, error: iErr }, { data: khataData, error: kErr }] =
+        await Promise.all([
+          supabase.from('stores').select('*').order('id'),
+          supabase.from('store_items').select('*').order('id', { ascending: false }),
+          supabase.from('khata_customers').select('*').eq('store_id', MY_STORE_ID).order('id')
+        ]);
+
+      if (sErr || iErr || kErr) throw sErr || iErr || kErr;
+
+      if (storesData && storesData.length > 0) {
+        const merged = storesData.map((st) => ({
+          ...st,
+          defaultDistance: st.id === MY_STORE_ID ? '250m' : '650m',
+          items: (itemsData || []).filter((it) => it.store_id === st.id)
+        }));
+        setRemoteStores(merged);
+
+        const myItems = (itemsData || []).filter((it) => it.store_id === MY_STORE_ID);
+        if (myItems.length > 0) setShopkeeperItems(myItems);
+      }
+
+      if (khataData) {
+        setKhataCustomers(khataData);
+      }
+
+      setDbConnected(true);
+    } catch (err) {
+      console.error('Supabase fetch error (using local fallback):', err);
+      setDbConnected(false);
+    } finally {
+      setDbLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
-    if (view !== 'customer') return
+    void Promise.resolve().then(fetchSupabaseData);
+  }, [fetchSupabaseData]);
+
+  useEffect(() => {
+    localStorage.setItem('ldf_shop_items', JSON.stringify(shopkeeperItems));
+  }, [shopkeeperItems]);
+
+  useEffect(() => {
+    localStorage.setItem('ldf_khata_customers', JSON.stringify(khataCustomers));
+  }, [khataCustomers]);
+
+  const rawStores = dbConnected
+    ? remoteStores.map((st) => (st.id === MY_STORE_ID ? { ...st, items: shopkeeperItems } : st))
+    : [
+        {
+          id: MY_STORE_ID,
+          name: 'Rudra Daily Essentials',
+          area: 'Waghodia Road',
+          phone: '919825011103',
+          defaultDistance: '250m',
+          rating: '5.0',
+          address: 'Waghodia Road, Near Parul Cross Lane, Vadodara',
+          lat: 22.2912,
+          lng: 73.2365,
+          items: shopkeeperItems
+        },
+        ...BASE_STORES
+      ];
+
+  const allStores = rawStores.map((store) => {
+    if (!userCoords) {
+      return { ...store, computedDistance: store.defaultDistance || '500m', sortKm: 999 };
+    }
+    const km = calculateDistanceKm(userCoords.lat, userCoords.lng, store.lat, store.lng);
+    return { ...store, computedDistance: formatDistance(km), sortKm: km };
+  });
+
+  const sortedStores = userCoords
+    ? [...allStores].sort((a, b) => a.sortKm - b.sortKm)
+    : allStores;
+
+  const areas = ['All', ...Array.from(new Set(allStores.map((s) => s.area)))];
+
+  const filteredStores = sortedStores.filter((store) => {
+    if (selectedArea !== 'All' && store.area !== selectedArea) return false;
+
+    const q = (searchQuery || '').trim().toLowerCase();
+    const availableItems = inStockOnly
+      ? store.items.filter((i) => i.status !== 'out_of_stock')
+      : store.items;
+
+    if (!q) return true;
+    const tokens = q.split(/[,\s]+/).map((t) => t.trim()).filter(Boolean);
+    if (tokens.length === 0) return true;
+
+    if (searchMode === 'and') {
+      return tokens.every((tok) =>
+        availableItems.some((item) => matchTokenWithItem(tok, item.name))
+      );
+    }
+    return tokens.some((tok) =>
+      availableItems.some((item) => matchTokenWithItem(tok, item.name))
+    );
+  });
+
+  const detectLocation = () => {
     if (!navigator.geolocation) {
-      setGpsError('Geolocation not available')
-      return
+      alert('Geolocation is not supported by your browser.');
+      return;
     }
+    setGpsLoading(true);
     navigator.geolocation.getCurrentPosition(
       (pos) => {
-        setUserCoords({ lat: pos.coords.latitude, lng: pos.coords.longitude })
-        setGpsError(null)
+        setUserCoords({ lat: pos.coords.latitude, lng: pos.coords.longitude });
+        setGpsLoading(false);
       },
       () => {
-        setUserCoords({ lat: 22.3072, lng: 73.1812 })
-        setGpsError('Using fallback Vadodara coordinates.')
-      },
-      { enableHighAccuracy: true, timeout: 10000 }
-    )
-  }, [view])
+        setGpsLoading(false);
+        alert('Location access denied. Showing default Vadodara distances.');
+      }
+    );
+  };
 
-  const calcDist = (lat1, lon1, lat2, lon2) => {
-    const R = 6371
-    const dLat = ((lat2 - lat1) * Math.PI) / 180
-    const dLon = ((lon2 - lon1) * Math.PI) / 180
-    const a = Math.sin(dLat / 2) ** 2 + Math.cos((lat1 * Math.PI) / 180) * Math.cos((lat2 * Math.PI) / 180) * Math.sin(dLon / 2) ** 2
-    return (R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))).toFixed(2)
-  }
+  const toggleCartItem = (storeId, item) => {
+    if (item.status === 'out_of_stock') return;
+    setCart((prev) => {
+      const storeCart = prev[storeId] || [];
+      const exists = storeCart.some((i) => i.name === item.name);
+      const updated = exists
+        ? storeCart.filter((i) => i.name !== item.name)
+        : [...storeCart, item];
+      return { ...prev, [storeId]: updated };
+    });
+  };
 
-  const totalKhataBalance = khataCustomers.reduce((acc, customer) => acc + customer.balance, 0)
-  const searchWords = searchQuery.toLowerCase().split(/\s+/).filter((word) => word.trim() !== '')
+  const sendWhatsAppOrder = (store) => {
+    const selected = cart[store.id] || [];
+    const message = selected.length > 0
+      ? `Hello ${store.name}, I found your shop on Local Dukaan Finder. Please pack these items:\n\n${selected
+          .map((i, idx) => `${idx + 1}. ${i.name} (${i.unit}) - ₹${i.price}`)
+          .join('\n')}\n\nEstimated Total: ₹${selected.reduce((sum, i) => sum + Number(i.price), 0)}`
+      : `Hello ${store.name}, I saw on Local Dukaan Finder that you stock "${searchQuery.trim() || 'groceries'}". Is it available right now?`;
+    window.open(`https://wa.me/${store.phone}?text=${encodeURIComponent(message)}`, '_blank');
+  };
 
-  const filteredStores = initialStores
-    .map((store) => {
-      const dist = userCoords ? calcDist(userCoords.lat, userCoords.lng, store.lat, store.lng) : '0.40'
-      return { ...store, liveDistance: `${dist} km away`, sortDist: parseFloat(dist) }
-    })
-    .filter((store) => searchWords.length > 0 && store.items.some((item) => searchWords.some((word) => item.includes(word))))
-    .sort((a, b) => a.sortDist - b.sortDist)
+  const openGoogleMaps = (lat, lng) => {
+    window.open(`https://www.google.com/maps/search/?api=1&query=${lat},${lng}`, '_blank');
+  };
 
-  const handleImageUpload = (event) => {
-    const file = event.target.files?.[0]
-    if (!file) return
+  const handleImageUpload = (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
 
-    setOcrLoading(true)
-    setShowOcrSuggestions(false)
-
+    setOcrLoading(true);
     Tesseract.recognize(file, 'eng')
       .then(({ data: { text } }) => {
-        const normalized = text.toLowerCase()
-        setRawOcrText(text.trim())
-        const matched = defaultKeywords.filter((keyword) => normalized.includes(keyword))
-        if (matched.length > 0) {
-          setSearchQuery(matched.join(' '))
-        } else {
-          setSearchQuery(text.trim())
-          setShowOcrSuggestions(true)
-        }
-      })
-      .catch(() => {
-        alert('OCR failed. Please try again.')
-      })
-      .finally(() => {
-        setOcrLoading(false)
-      })
-  }
+        setOcrText(text);
+        const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        let tokens = lines.length > 0 ? lines : text.split(/[,\s]+/);
+        tokens = tokens.map((t) => t.trim()).filter(Boolean);
 
-  const startVoice = () => {
-    const Speech = window.SpeechRecognition || window.webkitSpeechRecognition
-    if (!Speech) return alert('Voice search requires Chrome or a compatible browser.')
+        const normalize = (s) => s.toLowerCase().replace(/[^a-z0-9 ]/g, '').trim();
+        const rawNormalized = tokens.map(normalize).filter(Boolean);
+        setOcrRawTokens(rawNormalized);
 
-    const recognition = new Speech()
-    recognition.lang = 'en-IN'
-    recognition.onstart = () => setIsListening(true)
-    recognition.onresult = (event) => {
-      const transcript = event.results?.[0]?.[0]?.transcript || ''
-      setSearchQuery(transcript.replace(/[.]/g, ''))
-      setIsListening(false)
+        const masterItems = Array.from(
+          new Set(allStores.flatMap((s) => s.items.map((i) => i.name.toLowerCase())))
+        );
+
+        const corrections = {};
+        const finalTokens = rawNormalized.map((tok) => {
+          let best = null;
+          let bestScore = 0;
+          for (const cand of masterItems) {
+            const score = similarity(tok, cand);
+            if (score > bestScore) {
+              bestScore = score;
+              best = cand;
+            }
+          }
+          if (best && bestScore >= FUZZY_THRESHOLD) {
+            corrections[tok] = best;
+            return best;
+          }
+          return tok;
+        });
+
+        setOcrCorrections(corrections);
+        setOcrTokens(finalTokens);
+        setOcrEditableTokens(finalTokens);
+        setOcrConfirmed(false);
+        if (finalTokens.length > 1) setSearchMode('or');
+        setOcrLoading(false);
+      })
+      .catch((err) => {
+        console.error(err);
+        setOcrLoading(false);
+        alert('Failed to read image notes clearly.');
+      });
+  };
+
+  const startVoiceRecognition = async (target = 'customer') => {
+    if (!speechSupported) {
+      alert('Voice recognition is not supported in this browser. Please use Chrome.');
+      return;
     }
-    recognition.onerror = () => setIsListening(false)
-    recognition.start()
-  }
+    try {
+      if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+        await navigator.mediaDevices.getUserMedia({ audio: true });
+      }
+    } catch {
+      alert('Microphone access was denied.');
+      return;
+    }
 
-  const handleAddItem = (event) => {
-    event.preventDefault()
-    if (!newItemInput.trim()) return
-    setShopkeeperItems([...shopkeeperItems, newItemInput.trim()])
-    setNewItemInput('')
-  }
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const recognition = new SpeechRecognition();
+    recognition.continuous = false;
+    recognition.lang = 'en-IN';
+    recognition.interimResults = false;
 
-  const handleAddCustomer = (event) => {
-    event.preventDefault()
-    if (!newCustomerName.trim()) return
-    setKhataCustomers([
-      ...khataCustomers,
-      { id: Date.now().toString(), name: newCustomerName.trim(), phone: newCustomerPhone.trim() || 'N/A', balance: 0 }
-    ])
-    setNewCustomerName('')
-    setNewCustomerPhone('')
-  }
+    recognition.onstart = () => setIsListening(true);
+    recognition.onresult = (event) => {
+      const spokenText = event.results[0][0].transcript.replace(/[.]/g, '').trim();
+      if (target === 'customer') setSearchQuery(spokenText);
+      else if (target === 'shopkeeper') setNewItemInput(spokenText);
+      setIsListening(false);
+    };
+    recognition.onerror = () => setIsListening(false);
+    recognition.onend = () => setIsListening(false);
+    recognition.start();
+  };
 
-  const handleUpdateBalance = (type) => {
-    const amount = parseFloat(transactionAmount)
-    if (Number.isNaN(amount) || amount <= 0 || !selectedCustomerId) return
-    setKhataCustomers(
-      khataCustomers.map((customer) =>
-        customer.id === selectedCustomerId
-          ? { ...customer, balance: Math.max(0, type === 'add' ? customer.balance + amount : customer.balance - amount) }
-          : customer
-      )
-    )
-    setTransactionAmount('')
-  }
+  const handleAddItem = async (e) => {
+    e.preventDefault();
+    if (!newItemInput.trim()) return;
+    const price = parseFloat(newItemPrice) || 50;
+    const newItem = {
+      store_id: MY_STORE_ID,
+      name: newItemInput.trim(),
+      price,
+      unit: newItemUnit.trim() || '1 unit',
+      status: 'in_stock'
+    };
+
+    setNewItemInput('');
+    setNewItemPrice('');
+
+    if (dbConnected && supabase) {
+      const { data, error } = await supabase
+        .from('store_items')
+        .insert([newItem])
+        .select()
+        .single();
+      if (!error && data) {
+        setShopkeeperItems((prev) => [data, ...prev]);
+        return;
+      }
+    }
+    setShopkeeperItems((prev) => [{ id: Date.now(), ...newItem }, ...prev]);
+  };
+
+  const cycleItemStatus = async (idx) => {
+    const order = ['in_stock', 'low_stock', 'out_of_stock'];
+    const target = shopkeeperItems[idx];
+    if (!target) return;
+    const nextStatus = order[(order.indexOf(target.status) + 1) % order.length];
+
+    setShopkeeperItems((prev) =>
+      prev.map((item, i) => (i === idx ? { ...item, status: nextStatus } : item))
+    );
+
+    if (dbConnected && supabase && target.id) {
+      await supabase
+        .from('store_items')
+        .update({ status: nextStatus, updated_at: new Date().toISOString() })
+        .eq('id', target.id);
+    }
+  };
+
+  const deleteShopItem = async (idx) => {
+    const target = shopkeeperItems[idx];
+    setShopkeeperItems((prev) => prev.filter((_, i) => i !== idx));
+
+    if (dbConnected && supabase && target?.id) {
+      await supabase.from('store_items').delete().eq('id', target.id);
+    }
+  };
+
+  const totalKhataBalance = khataCustomers.reduce((acc, curr) => acc + Number(curr.balance), 0);
+
+  const handleAddCustomer = async (e) => {
+    e.preventDefault();
+    if (!newCustomerName.trim()) return;
+    const payload = {
+      store_id: MY_STORE_ID,
+      name: newCustomerName.trim(),
+      phone: newCustomerPhone.trim() || '9876543210',
+      balance: 0
+    };
+    setNewCustomerName('');
+    setNewCustomerPhone('');
+
+    if (dbConnected && supabase) {
+      const { data, error } = await supabase
+        .from('khata_customers')
+        .insert([payload])
+        .select()
+        .single();
+      if (!error && data) {
+        setKhataCustomers((prev) => [...prev, data]);
+        return;
+      }
+    }
+    setKhataCustomers((prev) => [...prev, { id: Date.now(), ...payload }]);
+  };
+
+  const handleUpdateBalance = async (type) => {
+    const amt = parseFloat(transactionAmount);
+    if (isNaN(amt) || amt <= 0 || !selectedCustomerId) return;
+    const custId = parseInt(selectedCustomerId, 10);
+    const target = khataCustomers.find((c) => c.id === custId);
+    if (!target) return;
+
+    const updated = Math.max(
+      0,
+      type === 'add' ? Number(target.balance) + amt : Number(target.balance) - amt
+    );
+
+    setKhataCustomers((prev) =>
+      prev.map((c) => (c.id === custId ? { ...c, balance: updated } : c))
+    );
+    setTransactionAmount('');
+
+    if (dbConnected && supabase) {
+      await supabase
+        .from('khata_customers')
+        .update({ balance: updated, updated_at: new Date().toISOString() })
+        .eq('id', custId);
+    }
+  };
+
+  const sendKhataReminder = (cust) => {
+    const cleanPhone = cust.phone.replace(/\D/g, '');
+    const fullPhone = cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone;
+    const msg = `Namaste ${cust.name}, this is a polite reminder from Rudra Daily Essentials regarding your pending Khata balance of ₹${cust.balance}. Thank you!`;
+    window.open(`https://wa.me/${fullPhone}?text=${encodeURIComponent(msg)}`, '_blank');
+  };
+
+  const statusBadge = (status) => {
+    if (status === 'in_stock')
+      return <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700">In Stock</span>;
+    if (status === 'low_stock')
+      return <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-700">Low Stock</span>;
+    return <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-100 text-rose-700">Out of Stock</span>;
+  };
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100 font-sans transition-colors duration-200">
-      <header className="bg-gradient-to-r from-indigo-600 via-purple-600 to-indigo-700 text-white py-8 px-4 text-center shadow-lg relative">
-        <button
-          type="button"
-          onClick={() => setDarkMode(!darkMode)}
-          className="absolute top-4 right-4 rounded-xl bg-white/20 px-3 py-2 text-xs font-semibold transition hover:bg-white/30"
-        >
-          {darkMode ? 'Light Mode' : 'Dark Mode'}
-        </button>
+    <div className="min-h-screen bg-slate-50 font-sans text-slate-800">
+      <header className="bg-gradient-to-r from-indigo-600 via-purple-600 to-indigo-700 text-white py-10 px-4 text-center shadow-lg">
+        <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/15 text-xs font-semibold mb-3">
+          <span className={`w-2 h-2 rounded-full ${dbConnected ? 'bg-emerald-400' : 'bg-amber-300'}`} />
+          {dbLoading
+            ? 'Connecting to Cloud Database...'
+            : dbConnected
+            ? 'Live Supabase PostgreSQL Sync Active'
+            : 'Local Offline Mode'}
+        </div>
 
-        <h1 className="text-3xl font-extrabold tracking-tight">Local Dukaan Finder</h1>
-        <p className="text-indigo-100 mt-1 text-sm">Local search, OCR, voice, and ledger features for your store.</p>
+        <h1 className="text-4xl font-extrabold tracking-tight drop-shadow-md">
+          🏪 Local Dukaan Finder
+        </h1>
+        <p className="text-indigo-100 mt-2 text-lg max-w-2xl mx-auto">
+          Check live kirana stock across Vadodara, scan handwritten grocery slips, and order directly on WhatsApp.
+        </p>
 
-        <div className="mt-6 flex flex-wrap justify-center gap-3">
+        <div className="mt-7 flex flex-wrap justify-center gap-3">
           <button
-            type="button"
-            onClick={() => {
-              setView('customer')
-              setSearchQuery('')
-              setShowOcrSuggestions(false)
-            }}
-            className={`px-5 py-2.5 rounded-xl text-sm font-bold transition ${view === 'customer' ? 'bg-white text-indigo-700' : 'bg-indigo-500 text-white hover:bg-indigo-400'}`}
+            onClick={() => setView('customer')}
+            className={`px-6 py-3 rounded-xl font-bold transition-all shadow-md ${
+              view === 'customer'
+                ? 'bg-white text-indigo-700 ring-4 ring-indigo-300'
+                : 'bg-indigo-500 hover:bg-indigo-400 text-white'
+            }`}
           >
-            Customer View
+            🔍 Find Items Nearby
           </button>
           <button
-            type="button"
             onClick={() => setView('shopkeeper')}
-            className={`px-5 py-2.5 rounded-xl text-sm font-bold transition ${view === 'shopkeeper' ? 'bg-white text-emerald-700' : 'bg-emerald-600 text-white hover:bg-emerald-500'}`}
+            className={`px-6 py-3 rounded-xl font-bold transition-all shadow-md ${
+              view === 'shopkeeper'
+                ? 'bg-white text-emerald-700 ring-4 ring-emerald-300'
+                : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+            }`}
           >
-            Shopkeeper View
+            👨‍💼 Shopkeeper Dashboard
           </button>
           {view !== 'home' && (
-            <button type="button" onClick={() => setView('home')} className="px-4 py-2.5 rounded-xl bg-slate-800 text-white hover:bg-slate-700">
-              Go Home
+            <button
+              onClick={() => setView('home')}
+              className="px-5 py-3 rounded-xl font-bold bg-slate-900 hover:bg-slate-800 text-white transition-all shadow-md"
+            >
+              🏠 Home
             </button>
           )}
         </div>
       </header>
 
-      <main className="max-w-5xl mx-auto p-4 mt-4">
+      <main className="max-w-5xl mx-auto p-6 mt-4">
         {view === 'home' && (
-          <div className="rounded-2xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 p-8 shadow-md text-center max-w-xl mx-auto mt-6">
-            <div className="text-5xl mb-3">Store Finder</div>
-            <h2 className="text-2xl font-bold">Welcome, Rudra</h2>
-            <p className="text-slate-500 dark:text-slate-400 mt-2">Use the controls above to explore Customer search or Shopkeeper management.</p>
+          <div className="space-y-8 mt-4">
+            <div className="bg-white rounded-2xl p-8 border border-slate-200 shadow-lg text-center">
+              <h2 className="text-2xl font-extrabold text-slate-900">
+                Stop walking shop-to-shop for daily essentials
+              </h2>
+              <p className="text-slate-500 mt-2 max-w-xl mx-auto">
+                Search any item by typing, speaking, or snapping a photo of your handwritten list. Compare prices across neighborhood stores in Vadodara.
+              </p>
+
+              <div className="mt-6 flex flex-col sm:flex-row gap-2 max-w-xl mx-auto">
+                <input
+                  type="text"
+                  placeholder="Try searching 'milk', 'rice', 'paneer', 'atta'..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && setView('customer')}
+                  className="flex-1 p-3.5 border-2 border-indigo-500 rounded-xl focus:outline-none"
+                />
+                <button
+                  onClick={() => setView('customer')}
+                  className="px-6 py-3.5 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-xl shadow"
+                >
+                  Search Stock
+                </button>
+              </div>
+            </div>
+
+            <div className="grid md:grid-cols-3 gap-5">
+              <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
+                <div className="text-3xl mb-2">📸</div>
+                <h3 className="font-bold text-lg text-slate-900">Handwritten Slip OCR</h3>
+                <p className="text-sm text-slate-500 mt-1">
+                  Upload a photo of your paper grocery list—browser OCR extracts items and auto-corrects spelling typos.
+                </p>
+              </div>
+              <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
+                <div className="text-3xl mb-2">💬</div>
+                <h3 className="font-bold text-lg text-slate-900">1-Click WhatsApp Basket</h3>
+                <p className="text-sm text-slate-500 mt-1">
+                  Tap items on any store card to build a mini basket and send an itemized order directly to the shopkeeper.
+                </p>
+              </div>
+              <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
+                <div className="text-3xl mb-2">☁️</div>
+                <h3 className="font-bold text-lg text-slate-900">Live Cloud Sync</h3>
+                <p className="text-sm text-slate-500 mt-1">
+                  Shopkeeper updates to stock availability, prices, and Digital Khata sync instantly to PostgreSQL.
+                </p>
+              </div>
+            </div>
           </div>
         )}
 
         {view === 'customer' && (
-          <div className="space-y-4">
-            <div className={`rounded-2xl border p-3 text-center text-sm font-semibold ${userCoords ? 'bg-emerald-50 border-emerald-200 text-emerald-700 dark:bg-emerald-950/40 dark:border-emerald-700 dark:text-emerald-300' : 'bg-amber-50 border-amber-200 text-amber-700 dark:bg-amber-950/40 dark:border-amber-700 dark:text-amber-300'}`}>
-              {userCoords ? `GPS Active — Lat ${userCoords.lat.toFixed(4)}, Lng ${userCoords.lng.toFixed(4)}` : gpsError || 'Waiting for location...'}
-            </div>
-
-            <section className="rounded-2xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 p-5 shadow-sm">
-              <div className="sm:flex items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-700 pb-3">
+          <div className="space-y-6">
+            <div className="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm">
+              <div className="md:flex justify-between items-center border-b pb-4">
                 <div>
-                  <h3 className="text-lg font-bold text-indigo-700 dark:text-indigo-300">Search Local Stores</h3>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">Search by name, scan a receipt or speak your item list.</p>
+                  <h3 className="text-2xl font-bold text-indigo-700">🔎 Smart Inventory Search</h3>
+                  <p className="text-slate-400 text-xs mt-0.5">
+                    Fuzzy typo-tolerant search • Real GPS distance • Tap items to build a WhatsApp order
+                  </p>
                 </div>
-                <div className="flex flex-wrap gap-2">
-                  <label className="cursor-pointer rounded-xl bg-indigo-600 px-3 py-2 text-xs font-bold text-white hover:bg-indigo-500">
-                    Scan Chit
+
+                <div className="mt-4 md:mt-0 bg-indigo-50 border border-indigo-200 p-3 rounded-xl flex flex-wrap items-center gap-2">
+                  <label className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold px-3 py-2 rounded-lg cursor-pointer shadow-sm">
+                    📷 Scan Slip
                     <input type="file" accept="image/*" onChange={handleImageUpload} className="hidden" />
                   </label>
                   <button
                     type="button"
-                    onClick={startVoice}
-                    className={`rounded-xl px-3 py-2 text-xs font-bold text-white transition ${isListening ? 'bg-red-500 animate-pulse' : 'bg-slate-800 hover:bg-slate-700'}`}
+                    onClick={() => startVoiceRecognition('customer')}
+                    className="bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold px-3 py-2 rounded-lg shadow-sm"
                   >
-                    {isListening ? 'Listening...' : 'Voice Search'}
+                    🎙️ {isListening ? 'Listening...' : 'Voice'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={detectLocation}
+                    className="bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold px-3 py-2 rounded-lg shadow-sm"
+                  >
+                    📍 {gpsLoading ? 'Locating...' : userCoords ? 'GPS Active' : 'Sort by GPS'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSearchMode((prev) => (prev === 'and' ? 'or' : 'and'))}
+                    className="bg-white border border-indigo-200 text-indigo-700 text-xs px-3 py-2 rounded-lg font-semibold"
+                  >
+                    Match: {searchMode.toUpperCase()}
                   </button>
                 </div>
               </div>
 
-              <div className="mt-4 space-y-3">
-                <input
-                  value={searchQuery}
-                  onChange={(event) => {
-                    setSearchQuery(event.target.value)
-                    setShowOcrSuggestions(false)
-                  }}
-                  placeholder="Type items like milk rice sugar"
-                  className="w-full rounded-2xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-3 text-sm outline-none"
-                />
-                {ocrLoading && <div className="text-xs font-semibold text-indigo-600">Scanning image... please wait.</div>}
-                {showOcrSuggestions && rawOcrText && (
-                  <div className="rounded-2xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 dark:bg-amber-950/30 dark:border-amber-700 dark:text-amber-300">
-                    OCR found: <span className="font-semibold">{rawOcrText}</span>
-                  </div>
-                )}
-              </div>
-            </section>
+              <input
+                type="text"
+                placeholder="Type items e.g. 'milk, bread, sugar' or 'paneer'..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                className="w-full p-4 mt-4 border-2 border-indigo-500 rounded-xl text-lg focus:outline-none focus:ring-4 focus:ring-indigo-100"
+              />
 
-            {searchQuery && (
-              <section className="grid gap-4 md:grid-cols-2">
-                {filteredStores.length > 0 ? (
-                  filteredStores.map((store) => (
-                    <div key={store.id} className="rounded-2xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 p-5 shadow-sm">
-                      <div className="flex items-start justify-between gap-3">
-                        <div>
-                          <h4 className="text-lg font-bold text-slate-900 dark:text-slate-100">{store.name}</h4>
-                          <p className="text-xs text-slate-500 dark:text-slate-400">{store.address}</p>
-                        </div>
-                        <span className="text-xs font-semibold text-indigo-600 dark:text-indigo-300">{store.liveDistance}</span>
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap gap-1.5">
+                  {areas.map((area) => (
+                    <button
+                      key={area}
+                      onClick={() => setSelectedArea(area)}
+                      className={`text-xs px-3 py-1.5 rounded-full font-semibold transition-all ${
+                        selectedArea === area
+                          ? 'bg-indigo-600 text-white'
+                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                      }`}
+                    >
+                      {area}
+                    </button>
+                  ))}
+                </div>
+                <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={inStockOnly}
+                    onChange={(e) => setInStockOnly(e.target.checked)}
+                    className="rounded text-indigo-600"
+                  />
+                  Hide Out-of-Stock Items
+                </label>
+              </div>
+
+              {ocrLoading && (
+                <p className="mt-3 text-xs text-indigo-600 font-semibold animate-pulse">
+                  🤖 Reading handwritten slip via Tesseract OCR...
+                </p>
+              )}
+
+              {(ocrText || ocrTokens.length > 0) && (
+                <div className="mt-3 text-sm text-slate-600 bg-slate-50 p-3 rounded-lg border border-slate-200">
+                  <div className="font-semibold text-slate-700">Parsed Items (edit before search):</div>
+                  <div className="flex flex-wrap gap-2 mt-2">
+                    {ocrRawTokens.map((t, i) => (
+                      <div key={i} className="flex items-center gap-1.5 bg-white p-1.5 rounded border">
+                        <span className="text-xs text-slate-500">{t}</span>
+                        {ocrCorrections[t] && (
+                          <span className="text-xs text-emerald-700 font-semibold">→ {ocrCorrections[t]}</span>
+                        )}
+                        <input
+                          value={ocrEditableTokens[i] || ''}
+                          onChange={(e) =>
+                            setOcrEditableTokens((prev) => {
+                              const copy = [...prev];
+                              copy[i] = e.target.value;
+                              return copy;
+                            })
+                          }
+                          className="text-xs px-2 py-0.5 rounded border w-24"
+                        />
                       </div>
-                      <div className="mt-4 space-y-3">
-                        <div className="text-xs uppercase tracking-wide text-slate-400 dark:text-slate-500">Catalog</div>
-                        <div className="flex flex-wrap gap-2">
-                          {store.items.map((item, index) => {
-                            const matched = searchWords.some((word) => item.includes(word))
-                            return (
-                              <span
-                                key={index}
-                                className={`rounded-full px-2 py-1 text-xs font-semibold border ${
-                                  matched
-                                    ? 'bg-indigo-600 text-white border-indigo-600'
-                                    : 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-700 dark:text-slate-200 dark:border-slate-600'
-                                }`}
-                              >
-                                {item}
+                    ))}
+                  </div>
+                  <div className="mt-3 flex items-center gap-2">
+                    <button
+                      onClick={() => {
+                        const q = ocrEditableTokens.map((t) => t.trim()).filter(Boolean).join(' ');
+                        if (q) {
+                          setSearchQuery(q);
+                          setOcrConfirmed(true);
+                        }
+                      }}
+                      className="bg-indigo-600 text-white text-xs font-bold px-3 py-1.5 rounded-lg"
+                    >
+                      Apply & Search
+                    </button>
+                    <button
+                      onClick={() => {
+                        setOcrEditableTokens([]);
+                        setOcrTokens([]);
+                        setOcrRawTokens([]);
+                        setOcrText('');
+                        setOcrCorrections({});
+                        setOcrConfirmed(false);
+                      }}
+                      className="bg-slate-200 text-slate-700 text-xs font-bold px-3 py-1.5 rounded-lg"
+                    >
+                      Clear OCR
+                    </button>
+                    {ocrConfirmed && <span className="text-xs text-emerald-700 font-semibold">✓ Applied</span>}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {filteredStores.length === 0 ? (
+              <div className="bg-white rounded-2xl p-8 border border-slate-200 text-center">
+                <p className="text-slate-600 font-semibold">No matching stores found in {selectedArea}.</p>
+                <p className="text-xs text-slate-400 mt-1">Try switching area to "All" or Match mode to "OR".</p>
+              </div>
+            ) : (
+              <div className="grid md:grid-cols-2 gap-5">
+                {filteredStores.map((store) => {
+                  const storeCart = cart[store.id] || [];
+                  const basketTotal = storeCart.reduce((sum, i) => sum + Number(i.price), 0);
+                  const queryTokens = (searchQuery || '')
+                    .trim()
+                    .toLowerCase()
+                    .split(/[,\s]+/)
+                    .filter(Boolean);
+
+                  return (
+                    <div
+                      key={store.id}
+                      className="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm flex flex-col justify-between hover:border-indigo-400 transition-all"
+                    >
+                      <div>
+                        <div className="flex justify-between items-start gap-2">
+                          <div>
+                            <div className="flex items-center gap-2">
+                              <h5 className="text-lg font-bold text-slate-900">{store.name}</h5>
+                              <span className="text-xs font-bold text-amber-600">⭐ {store.rating}</span>
+                            </div>
+                            <p className="text-slate-400 text-xs font-medium mt-0.5">
+                              📍 {store.address}
+                            </p>
+                          </div>
+                          <span className="bg-indigo-50 text-indigo-700 text-xs font-extrabold px-2.5 py-1 rounded-full shrink-0">
+                            {store.computedDistance}
+                          </span>
+                        </div>
+
+                        <div className="mt-4 border-t pt-3">
+                          <div className="flex justify-between items-center mb-2">
+                            <span className="text-xs text-slate-400 uppercase font-bold">
+                              Tap items to add to WhatsApp order:
+                            </span>
+                            {storeCart.length > 0 && (
+                              <span className="text-xs font-bold text-emerald-700">
+                                {storeCart.length} selected (₹{basketTotal})
                               </span>
-                            )
-                          })}
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap gap-1.5">
+                            {store.items
+                              .filter((item) => !inStockOnly || item.status !== 'out_of_stock')
+                              .map((item, i) => {
+                                const isMatched =
+                                  queryTokens.length > 0 &&
+                                  queryTokens.some((t) => matchTokenWithItem(t, item.name));
+                                const isSelected = storeCart.some((c) => c.name === item.name);
+                                const isOut = item.status === 'out_of_stock';
+
+                                return (
+                                  <button
+                                    key={item.id || i}
+                                    type="button"
+                                    disabled={isOut}
+                                    onClick={() => toggleCartItem(store.id, item)}
+                                    className={`text-xs px-2.5 py-1 rounded-lg border flex items-center gap-1.5 transition-all ${
+                                      isOut
+                                        ? 'bg-slate-50 text-slate-400 border-slate-200 line-through cursor-not-allowed'
+                                        : isSelected
+                                        ? 'bg-emerald-600 text-white border-emerald-600 font-bold shadow-sm'
+                                        : isMatched
+                                        ? 'bg-indigo-600 text-white border-indigo-600 font-semibold'
+                                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-indigo-300'
+                                    }`}
+                                  >
+                                    <span>{item.name}</span>
+                                    <span className="opacity-80">₹{item.price}</span>
+                                    {item.status === 'low_stock' && !isSelected && (
+                                      <span className="w-1.5 h-1.5 rounded-full bg-amber-500" title="Low Stock" />
+                                    )}
+                                  </button>
+                                );
+                              })}
+                          </div>
                         </div>
                       </div>
-                      <div className="mt-4 grid gap-2 sm:grid-cols-2">
+
+                      <div className="grid grid-cols-2 gap-2 mt-5">
                         <button
-                          type="button"
-                          onClick={() => window.open(`https://api.whatsapp.com/send?text=${encodeURIComponent(searchQuery)}`, '_blank')}
-                          className="rounded-xl bg-emerald-500 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-600"
+                          onClick={() => sendWhatsAppOrder(store)}
+                          className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-2.5 rounded-xl text-xs transition-all shadow-sm"
                         >
-                          WhatsApp
+                          💬 {storeCart.length > 0 ? `Order (${storeCart.length} • ₹${basketTotal})` : 'Ask on WhatsApp'}
                         </button>
                         <button
-                          type="button"
-                          onClick={() => window.open(`https://www.google.com/maps/search/?api=1&query=${store.lat},${store.lng}`, '_blank')}
-                          className="rounded-xl bg-sky-600 px-3 py-2 text-xs font-bold text-white hover:bg-sky-500"
+                          onClick={() => openGoogleMaps(store.lat, store.lng)}
+                          className="bg-sky-600 hover:bg-sky-500 text-white font-bold py-2.5 rounded-xl text-xs transition-all shadow-sm"
                         >
-                          Maps
+                          📍 Directions
                         </button>
                       </div>
                     </div>
-                  ))
-                ) : (
-                  <div className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-6 text-center text-slate-500 dark:text-slate-400">
-                    No local stores match your search.
-                  </div>
-                )}
-              </section>
+                  );
+                })}
+              </div>
             )}
           </div>
         )}
 
         {view === 'shopkeeper' && (
           <div className="space-y-6">
-            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-              <div className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-4 text-center shadow-sm">
-                <div className="text-3xl font-extrabold text-indigo-600 dark:text-indigo-300">{shopkeeperItems.length}</div>
-                <div className="text-xs uppercase text-slate-500 dark:text-slate-400">Products</div>
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+              <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm text-center">
+                <div className="text-2xl font-extrabold text-indigo-600">{shopkeeperItems.length}</div>
+                <div className="text-xs text-slate-400 font-bold uppercase">Catalog Items</div>
               </div>
-              <div className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-4 text-center shadow-sm">
-                <div className="text-3xl font-extrabold text-emerald-600 dark:text-emerald-300">{khataCustomers.length}</div>
-                <div className="text-xs uppercase text-slate-500 dark:text-slate-400">Customers</div>
+              <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm text-center">
+                <div className="text-2xl font-extrabold text-emerald-600">
+                  {shopkeeperItems.filter((i) => i.status === 'in_stock').length}
+                </div>
+                <div className="text-xs text-slate-400 font-bold uppercase">In Stock</div>
               </div>
-              <div className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-4 text-center shadow-sm">
-                <div className="text-3xl font-extrabold text-purple-600 dark:text-purple-300">4.8</div>
-                <div className="text-xs uppercase text-slate-500 dark:text-slate-400">Rating</div>
+              <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm text-center">
+                <div className="text-2xl font-extrabold text-purple-600">⭐ 5.0</div>
+                <div className="text-xs text-slate-400 font-bold uppercase">Store Rating</div>
               </div>
-              <div className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-4 text-center shadow-sm">
-                <div className="text-3xl font-extrabold text-rose-600 dark:text-rose-300">₹{totalKhataBalance}</div>
-                <div className="text-xs uppercase text-slate-500 dark:text-slate-400">Total Credit</div>
+              <div className="bg-white p-4 rounded-xl border border-rose-200 bg-rose-50/50 shadow-sm text-center">
+                <div className="text-2xl font-extrabold text-rose-600">₹{totalKhataBalance}</div>
+                <div className="text-xs text-rose-500 font-bold uppercase">Total Udhaar</div>
               </div>
             </div>
 
-            <section className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-6 shadow-sm">
-              <h3 className="text-xl font-bold text-slate-900 dark:text-slate-100">Inventory Control</h3>
-              <form onSubmit={handleAddItem} className="mt-4 flex flex-col gap-3 sm:flex-row">
-                <input
-                  value={newItemInput}
-                  onChange={(event) => setNewItemInput(event.target.value)}
-                  placeholder="Add a new product"
-                  className="flex-1 rounded-2xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-3 text-sm outline-none"
-                />
-                <button type="submit" className="rounded-2xl bg-emerald-600 px-5 py-3 text-sm font-bold text-white hover:bg-emerald-500">
-                  Add Item
+            <div className="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm">
+              <div className="flex justify-between items-center">
+                <div>
+                  <h3 className="text-xl font-bold text-slate-900">📦 Live Inventory Desk (Rudra Daily Essentials)</h3>
+                  <p className="text-xs text-slate-400">
+                    Click any item's status pill to toggle In Stock / Low Stock / Out of Stock.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => startVoiceRecognition('shopkeeper')}
+                  className="bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold px-3 py-2 rounded-lg"
+                >
+                  🎙️ {isListening ? 'Listening...' : 'Speak Item'}
                 </button>
+              </div>
+
+              <form onSubmit={handleAddItem} className="mt-4 grid grid-cols-1 sm:grid-cols-4 gap-2">
+                <input
+                  type="text"
+                  placeholder="Item name (e.g. Basmati Rice)"
+                  value={newItemInput}
+                  onChange={(e) => setNewItemInput(e.target.value)}
+                  className="sm:col-span-2 p-2.5 border rounded-xl focus:border-emerald-500 outline-none"
+                />
+                <input
+                  type="number"
+                  placeholder="Price (₹)"
+                  value={newItemPrice}
+                  onChange={(e) => setNewItemPrice(e.target.value)}
+                  className="p-2.5 border rounded-xl focus:border-emerald-500 outline-none"
+                />
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    placeholder="Unit (1kg)"
+                    value={newItemUnit}
+                    onChange={(e) => setNewItemUnit(e.target.value)}
+                    className="w-24 p-2.5 border rounded-xl focus:border-emerald-500 outline-none"
+                  />
+                  <button
+                    type="submit"
+                    className="flex-1 px-4 py-2 rounded-xl bg-indigo-600 text-white font-bold hover:bg-indigo-500"
+                  >
+                    + Add
+                  </button>
+                </div>
               </form>
-              <div className="mt-4 flex flex-wrap gap-2">
-                {shopkeeperItems.map((item, index) => (
-                  <span key={index} className="rounded-full border border-sky-200 bg-sky-50 px-3 py-1 text-xs font-semibold text-sky-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
-                    {item}
-                  </span>
+
+              <div className="mt-5 grid sm:grid-cols-2 md:grid-cols-3 gap-2.5">
+                {shopkeeperItems.map((item, idx) => (
+                  <div
+                    key={item.id || idx}
+                    className="p-3 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-between gap-2"
+                  >
+                    <div>
+                      <div className="font-bold text-sm text-slate-800">{item.name}</div>
+                      <div className="text-xs text-slate-500">
+                        ₹{item.price} / {item.unit}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button type="button" onClick={() => cycleItemStatus(idx)}>
+                        {statusBadge(item.status)}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => deleteShopItem(idx)}
+                        className="text-xs text-slate-400 hover:text-rose-600 px-1 font-bold"
+                        title="Remove item"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  </div>
                 ))}
               </div>
-            </section>
+            </div>
 
-            <section className="grid gap-6 lg:grid-cols-3">
-              <div className="lg:col-span-2 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-6 shadow-sm">
-                <h3 className="text-xl font-bold text-slate-900 dark:text-slate-100">Customer Ledger</h3>
-                <div className="mt-4 overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-700">
-                  <table className="w-full text-left text-sm border-collapse">
-                    <thead className="bg-slate-100 dark:bg-slate-900 text-slate-500 dark:text-slate-300 text-xs uppercase tracking-wide">
-                      <tr>
-                        <th className="p-3">Customer</th>
-                        <th className="p-3">Phone</th>
-                        <th className="p-3 text-right">Balance</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-200 dark:divide-slate-700">
-                      {khataCustomers.map((customer) => (
-                        <tr
-                          key={customer.id}
-                          onClick={() => setSelectedCustomerId(customer.id)}
-                          className={`cursor-pointer ${selectedCustomerId === customer.id ? 'bg-indigo-50 dark:bg-indigo-950' : ''}`}
-                        >
-                          <td className="p-3 font-semibold text-slate-900 dark:text-slate-100">{customer.name}</td>
-                          <td className="p-3 text-slate-500 dark:text-slate-400 text-xs">{customer.phone}</td>
-                          <td className={`p-3 text-right font-bold ${customer.balance > 0 ? 'text-rose-600 dark:text-rose-300' : 'text-slate-500 dark:text-slate-400'}`}>
-                            ₹{customer.balance}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+            <div className="bg-gradient-to-br from-amber-50 to-orange-50 rounded-2xl p-6 border-2 border-amber-200 shadow-md">
+              <h3 className="text-xl font-bold text-amber-900">📖 Digital Khata Ledger</h3>
 
-                <form onSubmit={handleAddCustomer} className="mt-4 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 p-4">
-                  <div className="grid gap-3 md:grid-cols-2">
-                    <input
-                      value={newCustomerName}
-                      onChange={(event) => setNewCustomerName(event.target.value)}
-                      placeholder="Customer name"
-                      className="rounded-2xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-4 py-3 text-sm outline-none"
-                    />
-                    <input
-                      value={newCustomerPhone}
-                      onChange={(event) => setNewCustomerPhone(event.target.value)}
-                      placeholder="Phone number"
-                      className="rounded-2xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-4 py-3 text-sm outline-none"
-                    />
-                  </div>
-                  <button type="submit" className="mt-4 rounded-2xl bg-slate-800 px-5 py-3 text-sm font-bold text-white hover:bg-slate-700">
-                    Register Customer
+              <div className="mt-4 bg-white p-4 rounded-xl border border-amber-100">
+                <h4 className="text-xs font-bold text-slate-700 uppercase">➕ Add New Customer</h4>
+                <form onSubmit={handleAddCustomer} className="mt-2 grid grid-cols-1 md:grid-cols-3 gap-3">
+                  <input
+                    type="text"
+                    placeholder="Customer name..."
+                    value={newCustomerName}
+                    onChange={(e) => setNewCustomerName(e.target.value)}
+                    className="px-3 py-2 border rounded-lg outline-none"
+                  />
+                  <input
+                    type="text"
+                    placeholder="WhatsApp Phone (10 digits)"
+                    value={newCustomerPhone}
+                    onChange={(e) => setNewCustomerPhone(e.target.value)}
+                    className="px-3 py-2 border rounded-lg outline-none"
+                  />
+                  <button
+                    type="submit"
+                    className="px-4 py-2 bg-amber-600 text-white rounded-lg font-bold hover:bg-amber-500"
+                  >
+                    Add Customer
                   </button>
                 </form>
               </div>
 
-              <div className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-6 shadow-sm">
-                <h3 className="text-xl font-bold text-slate-900 dark:text-slate-100">Post Transaction</h3>
-                <div className="mt-4 space-y-4">
+              <div className="mt-4 bg-white p-4 rounded-xl border border-amber-100">
+                <h4 className="text-xs font-bold text-slate-700 uppercase">💰 Record Udhaar / Cash Payment</h4>
+                <div className="mt-2 grid grid-cols-1 md:grid-cols-4 gap-3">
                   <select
                     value={selectedCustomerId}
-                    onChange={(event) => setSelectedCustomerId(event.target.value)}
-                    className="w-full rounded-2xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-4 py-3 text-sm outline-none"
+                    onChange={(e) => setSelectedCustomerId(e.target.value)}
+                    className="px-3 py-2 border rounded-lg outline-none"
                   >
-                    <option value="">Select customer</option>
-                    {khataCustomers.map((customer) => (
-                      <option key={customer.id} value={customer.id}>
-                        {customer.name} — ₹{customer.balance}
+                    <option value="">Select customer...</option>
+                    {khataCustomers.map((cust) => (
+                      <option key={cust.id} value={cust.id}>
+                        {cust.name} (₹{cust.balance})
                       </option>
                     ))}
                   </select>
-
                   <input
                     type="number"
-                    value={transactionAmount}
-                    onChange={(event) => setTransactionAmount(event.target.value)}
                     placeholder="Amount (₹)"
-                    className="w-full rounded-2xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-4 py-3 text-sm outline-none"
+                    value={transactionAmount}
+                    onChange={(e) => setTransactionAmount(e.target.value)}
+                    className="px-3 py-2 border rounded-lg outline-none"
                   />
-
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <button
-                      type="button"
-                      onClick={() => handleUpdateBalance('add')}
-                      className="rounded-2xl bg-rose-500 px-4 py-3 text-sm font-bold text-white hover:bg-rose-600"
-                    >
-                      Give Credit
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleUpdateBalance('receive')}
-                      className="rounded-2xl bg-emerald-600 px-4 py-3 text-sm font-bold text-white hover:bg-emerald-500"
-                    >
-                      Receive Payment
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleUpdateBalance('add')}
+                    className="px-4 py-2 bg-rose-500 text-white rounded-lg font-bold hover:bg-rose-600"
+                  >
+                    + Give Udhaar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleUpdateBalance('subtract')}
+                    className="px-4 py-2 bg-emerald-600 text-white rounded-lg font-bold hover:bg-emerald-500"
+                  >
+                    - Receive Cash
+                  </button>
                 </div>
               </div>
-            </section>
+
+              <div className="mt-4 grid gap-2">
+                {khataCustomers.map((cust) => (
+                  <div
+                    key={cust.id}
+                    className="bg-white p-3.5 rounded-xl border border-slate-200 flex flex-wrap justify-between items-center gap-3"
+                  >
+                    <div>
+                      <p className="font-bold text-slate-800">{cust.name}</p>
+                      <p className="text-xs text-slate-400">📞 {cust.phone}</p>
+                    </div>
+                    <div className="flex items-center gap-4">
+                      <div className="text-right">
+                        <p className="text-lg font-extrabold text-amber-700">₹{cust.balance}</p>
+                        <p className="text-[11px] text-slate-400">Outstanding</p>
+                      </div>
+                      {Number(cust.balance) > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => sendKhataReminder(cust)}
+                          className="px-3 py-1.5 bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 rounded-lg text-xs font-bold"
+                        >
+                          💬 Remind
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
           </div>
         )}
       </main>
     </div>
-  )
+  );
 }
+
+export default App;
