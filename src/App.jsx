@@ -40,6 +40,7 @@ function App() {
   // Cloud & GPS & Cart states
   const [dbConnected, setDbConnected] = useState(false);
   const [dbLoading, setDbLoading] = useState(Boolean(supabase));
+  const [realtimeLive, setRealtimeLive] = useState(false);
   const [remoteStores, setRemoteStores] = useState([]);
   const [userCoords, setUserCoords] = useState(null);
   const [gpsLoading, setGpsLoading] = useState(false);
@@ -156,6 +157,36 @@ function App() {
   useEffect(() => {
     void Promise.resolve().then(fetchSupabaseData);
   }, [fetchSupabaseData]);
+
+  // Live WebSocket Sync via Supabase Realtime
+  useEffect(() => {
+    if (!supabase || !dbConnected) return;
+
+    const channel = supabase
+      .channel('local-dukaan-realtime')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'store_items' },
+        () => {
+          void fetchSupabaseData();
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'stores' },
+        () => {
+          void fetchSupabaseData();
+        }
+      )
+      .subscribe((status) => {
+        setRealtimeLive(status === 'SUBSCRIBED');
+      });
+
+    return () => {
+      setRealtimeLive(false);
+      void supabase.removeChannel(channel);
+    };
+  }, [dbConnected, fetchSupabaseData]);
 
   useEffect(() => {
     localStorage.setItem('ldf_shop_items', JSON.stringify(shopkeeperItems));
@@ -570,11 +601,13 @@ function App() {
     <div className="min-h-screen bg-slate-50 font-sans text-slate-800">
       <header className="bg-gradient-to-r from-indigo-600 via-purple-600 to-indigo-700 text-white py-10 px-4 text-center shadow-lg">
         <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/15 text-xs font-semibold mb-3">
-          <span className={`w-2 h-2 rounded-full ${dbConnected ? 'bg-emerald-400' : 'bg-amber-300'}`} />
+          <span className={`w-2 h-2 rounded-full ${dbConnected && realtimeLive ? 'bg-emerald-400' : 'bg-amber-300'}`} />
           {dbLoading
             ? 'Connecting to Cloud Database...'
             : dbConnected
-            ? 'Live Supabase PostgreSQL Sync Active'
+            ? realtimeLive
+              ? 'Live Supabase Realtime WebSockets Active'
+              : 'Live Supabase PostgreSQL Sync Active'
             : 'Local Offline Mode'}
         </div>
 
