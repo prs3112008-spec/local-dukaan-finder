@@ -14,13 +14,28 @@ import {
 } from './data/stores';
 import { supabase } from './lib/supabase';
 
-const MY_STORE_ID = 3; // Rudra Daily Essentials
+const FALLBACK_STORE_ID = 3; // Rudra Daily Essentials
 
 function App() {
   const [view, setView] = useState('home');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedArea, setSelectedArea] = useState('All');
   const [inStockOnly, setInStockOnly] = useState(false);
+
+  // Supabase Auth States
+  const [session, setSession] = useState(null);
+  const [authMode, setAuthMode] = useState('login'); // 'login' | 'signup'
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authLoading, setAuthLoading] = useState(false);
+  const [authError, setAuthError] = useState('');
+
+  // New Store Onboarding States
+  const [newStoreName, setNewStoreName] = useState('');
+  const [newStoreArea, setNewStoreArea] = useState('Waghodia Road');
+  const [newStoreAddress, setNewStoreAddress] = useState('');
+  const [newStorePhone, setNewStorePhone] = useState('');
+  const [creatingStore, setCreatingStore] = useState(false);
 
   // Cloud & GPS & Cart states
   const [dbConnected, setDbConnected] = useState(false);
@@ -64,35 +79,69 @@ function App() {
     typeof window !== 'undefined' &&
     !!(window.SpeechRecognition || window.webkitSpeechRecognition);
 
-  // Fetch Live Data from Supabase
+  // Listen to Supabase Auth Session
+  useEffect(() => {
+    if (!supabase) return;
+    supabase.auth.getSession().then(({ data: { session: currentSession } }) => {
+      setSession(currentSession);
+    });
+    const {
+      data: { subscription }
+    } = supabase.auth.onAuthStateChange((_event, updatedSession) => {
+      setSession(updatedSession);
+    });
+    return () => subscription.unsubscribe();
+  }, []);
+
+  // Resolve the logged-in shopkeeper's store
+  const ownedStore =
+    dbConnected && session?.user?.id
+      ? remoteStores.find((st) => st.owner_id === session.user.id) || null
+      : null;
+
+  const activeStoreId = ownedStore ? ownedStore.id : FALLBACK_STORE_ID;
+  const activeStoreName = ownedStore ? ownedStore.name : 'Rudra Daily Essentials';
+
+  // Fetch Live Public Data + Authenticated Owner Khata from Supabase
   const fetchSupabaseData = useCallback(async () => {
-    if (!supabase) {
-      return;
-    }
+    if (!supabase) return;
     try {
-      const [{ data: storesData, error: sErr }, { data: itemsData, error: iErr }, { data: khataData, error: kErr }] =
+      const [{ data: storesData, error: sErr }, { data: itemsData, error: iErr }] =
         await Promise.all([
           supabase.from('stores').select('*').order('id'),
-          supabase.from('store_items').select('*').order('id', { ascending: false }),
-          supabase.from('khata_customers').select('*').eq('store_id', MY_STORE_ID).order('id')
+          supabase.from('store_items').select('*').order('id', { ascending: false })
         ]);
 
-      if (sErr || iErr || kErr) throw sErr || iErr || kErr;
+      if (sErr || iErr) throw sErr || iErr;
+
+      let matchedStoreId = FALLBACK_STORE_ID;
+      if (session?.user?.id && storesData) {
+        const userStore = storesData.find((st) => st.owner_id === session.user.id);
+        if (userStore) matchedStoreId = userStore.id;
+      }
 
       if (storesData && storesData.length > 0) {
         const merged = storesData.map((st) => ({
           ...st,
-          defaultDistance: st.id === MY_STORE_ID ? '250m' : '650m',
+          defaultDistance: st.id === matchedStoreId ? '250m' : '650m',
           items: (itemsData || []).filter((it) => it.store_id === st.id)
         }));
         setRemoteStores(merged);
 
-        const myItems = (itemsData || []).filter((it) => it.store_id === MY_STORE_ID);
-        if (myItems.length > 0) setShopkeeperItems(myItems);
+        const myItems = (itemsData || []).filter((it) => it.store_id === matchedStoreId);
+        setShopkeeperItems(myItems);
       }
 
-      if (khataData) {
-        setKhataCustomers(khataData);
+      if (session?.user?.id) {
+        const { data: khataData, error: kErr } = await supabase
+          .from('khata_customers')
+          .select('*')
+          .eq('store_id', matchedStoreId)
+          .order('id');
+
+        if (!kErr && khataData) {
+          setKhataCustomers(khataData);
+        }
       }
 
       setDbConnected(true);
@@ -102,7 +151,7 @@ function App() {
     } finally {
       setDbLoading(false);
     }
-  }, []);
+  }, [session]);
 
   useEffect(() => {
     void Promise.resolve().then(fetchSupabaseData);
@@ -116,11 +165,87 @@ function App() {
     localStorage.setItem('ldf_khata_customers', JSON.stringify(khataCustomers));
   }, [khataCustomers]);
 
+  // Auth Handlers
+  const handleAuthSubmit = async (e) => {
+    e.preventDefault();
+    if (!supabase) {
+      setAuthError('Supabase client is not configured.');
+      return;
+    }
+    setAuthLoading(true);
+    setAuthError('');
+
+    try {
+      if (authMode === 'login') {
+        const { error } = await supabase.auth.signInWithPassword({
+          email: authEmail.trim(),
+          password: authPassword
+        });
+        if (error) throw error;
+      } else {
+        const { error } = await supabase.auth.signUp({
+          email: authEmail.trim(),
+          password: authPassword
+        });
+        if (error) throw error;
+      }
+      setAuthPassword('');
+    } catch (err) {
+      setAuthError(err.message || 'Authentication failed.');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    if (supabase) {
+      await supabase.auth.signOut();
+    }
+    setSession(null);
+  };
+
+  // Register a New Store for a Newly Signed-Up Shopkeeper
+  const handleCreateStore = async (e) => {
+    e.preventDefault();
+    if (!supabase || !session?.user?.id || !newStoreName.trim()) return;
+    setCreatingStore(true);
+
+    const cleanDigits = newStorePhone.replace(/\D/g, '');
+    const formattedPhone =
+      cleanDigits.length === 10 ? `91${cleanDigits}` : cleanDigits || '919825011103';
+
+    const payload = {
+      name: newStoreName.trim(),
+      area: newStoreArea,
+      address: newStoreAddress.trim() || `${newStoreArea}, Vadodara`,
+      phone: formattedPhone,
+      rating: '5.0',
+      lat: userCoords?.lat || 22.2912,
+      lng: userCoords?.lng || 73.2365,
+      owner_id: session.user.id
+    };
+
+    const { error } = await supabase.from('stores').insert([payload]);
+    setCreatingStore(false);
+
+    if (error) {
+      alert(`Could not register store: ${error.message}`);
+      return;
+    }
+
+    setNewStoreName('');
+    setNewStoreAddress('');
+    setNewStorePhone('');
+    await fetchSupabaseData();
+  };
+
   const rawStores = dbConnected
-    ? remoteStores.map((st) => (st.id === MY_STORE_ID ? { ...st, items: shopkeeperItems } : st))
+    ? remoteStores.map((st) =>
+        st.id === activeStoreId ? { ...st, items: shopkeeperItems } : st
+      )
     : [
         {
-          id: MY_STORE_ID,
+          id: FALLBACK_STORE_ID,
           name: 'Rudra Daily Essentials',
           area: 'Waghodia Road',
           phone: '919825011103',
@@ -202,11 +327,12 @@ function App() {
 
   const sendWhatsAppOrder = (store) => {
     const selected = cart[store.id] || [];
-    const message = selected.length > 0
-      ? `Hello ${store.name}, I found your shop on Local Dukaan Finder. Please pack these items:\n\n${selected
-          .map((i, idx) => `${idx + 1}. ${i.name} (${i.unit}) - ₹${i.price}`)
-          .join('\n')}\n\nEstimated Total: ₹${selected.reduce((sum, i) => sum + Number(i.price), 0)}`
-      : `Hello ${store.name}, I saw on Local Dukaan Finder that you stock "${searchQuery.trim() || 'groceries'}". Is it available right now?`;
+    const message =
+      selected.length > 0
+        ? `Hello ${store.name}, I found your shop on Local Dukaan Finder. Please pack these items:\n\n${selected
+            .map((i, idx) => `${idx + 1}. ${i.name} (${i.unit}) - ₹${i.price}`)
+            .join('\n')}\n\nEstimated Total: ₹${selected.reduce((sum, i) => sum + Number(i.price), 0)}`
+        : `Hello ${store.name}, I saw on Local Dukaan Finder that you stock "${searchQuery.trim() || 'groceries'}". Is it available right now?`;
     window.open(`https://wa.me/${store.phone}?text=${encodeURIComponent(message)}`, '_blank');
   };
 
@@ -303,7 +429,7 @@ function App() {
     if (!newItemInput.trim()) return;
     const price = parseFloat(newItemPrice) || 50;
     const newItem = {
-      store_id: MY_STORE_ID,
+      store_id: activeStoreId,
       name: newItemInput.trim(),
       price,
       unit: newItemUnit.trim() || '1 unit',
@@ -321,6 +447,9 @@ function App() {
         .single();
       if (!error && data) {
         setShopkeeperItems((prev) => [data, ...prev]);
+        return;
+      } else if (error) {
+        alert(`Permission error: ${error.message}`);
         return;
       }
     }
@@ -360,7 +489,7 @@ function App() {
     e.preventDefault();
     if (!newCustomerName.trim()) return;
     const payload = {
-      store_id: MY_STORE_ID,
+      store_id: activeStoreId,
       name: newCustomerName.trim(),
       phone: newCustomerPhone.trim() || '9876543210',
       balance: 0
@@ -376,6 +505,9 @@ function App() {
         .single();
       if (!error && data) {
         setKhataCustomers((prev) => [...prev, data]);
+        return;
+      } else if (error) {
+        alert(`Could not add Khata customer: ${error.message}`);
         return;
       }
     }
@@ -410,16 +542,28 @@ function App() {
   const sendKhataReminder = (cust) => {
     const cleanPhone = cust.phone.replace(/\D/g, '');
     const fullPhone = cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone;
-    const msg = `Namaste ${cust.name}, this is a polite reminder from Rudra Daily Essentials regarding your pending Khata balance of ₹${cust.balance}. Thank you!`;
+    const msg = `Namaste ${cust.name}, this is a polite reminder from ${activeStoreName} regarding your pending Khata balance of ₹${cust.balance}. Thank you!`;
     window.open(`https://wa.me/${fullPhone}?text=${encodeURIComponent(msg)}`, '_blank');
   };
 
   const statusBadge = (status) => {
     if (status === 'in_stock')
-      return <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700">In Stock</span>;
+      return (
+        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700">
+          In Stock
+        </span>
+      );
     if (status === 'low_stock')
-      return <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-700">Low Stock</span>;
-    return <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-100 text-rose-700">Out of Stock</span>;
+      return (
+        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-700">
+          Low Stock
+        </span>
+      );
+    return (
+      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-100 text-rose-700">
+        Out of Stock
+      </span>
+    );
   };
 
   return (
@@ -518,10 +662,10 @@ function App() {
                 </p>
               </div>
               <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
-                <div className="text-3xl mb-2">☁️</div>
-                <h3 className="font-bold text-lg text-slate-900">Live Cloud Sync</h3>
+                <div className="text-3xl mb-2">🔐</div>
+                <h3 className="font-bold text-lg text-slate-900">RLS-Protected Cloud</h3>
                 <p className="text-sm text-slate-500 mt-1">
-                  Shopkeeper updates to stock availability, prices, and Digital Khata sync instantly to PostgreSQL.
+                  Authenticated shopkeeper accounts with PostgreSQL Row Level Security lock inventory and Digital Khata to each owner.
                 </p>
               </div>
             </div>
@@ -774,8 +918,192 @@ function App() {
           </div>
         )}
 
-        {view === 'shopkeeper' && (
+        {view === 'shopkeeper' && !session && (
+          <div className="max-w-md mx-auto bg-white rounded-2xl p-8 border border-slate-200 shadow-lg mt-4">
+            <div className="text-center mb-6">
+              <div className="text-3xl mb-2">🔐</div>
+              <h3 className="text-2xl font-extrabold text-slate-900">
+                {authMode === 'login' ? 'Shopkeeper Login' : 'Register Shopkeeper Account'}
+              </h3>
+              <p className="text-xs text-slate-500 mt-1">
+                {authMode === 'login'
+                  ? 'Sign in to manage your live inventory and private Digital Khata.'
+                  : 'Create an account to list your kirana store in Vadodara.'}
+              </p>
+            </div>
+
+            {authError && (
+              <div className="mb-4 p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-700">
+                {authError}
+              </div>
+            )}
+
+            <form onSubmit={handleAuthSubmit} className="space-y-4">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                  Email Address
+                </label>
+                <input
+                  type="email"
+                  required
+                  placeholder="shopkeeper@example.com"
+                  value={authEmail}
+                  onChange={(e) => setAuthEmail(e.target.value)}
+                  className="w-full p-3 border border-slate-300 rounded-xl focus:border-indigo-500 outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                  Password
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  placeholder="••••••••"
+                  value={authPassword}
+                  onChange={(e) => setAuthPassword(e.target.value)}
+                  className="w-full p-3 border border-slate-300 rounded-xl focus:border-indigo-500 outline-none"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={authLoading}
+                className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold shadow-md transition-all disabled:opacity-60"
+              >
+                {authLoading
+                  ? 'Please wait...'
+                  : authMode === 'login'
+                  ? 'Sign In to Dashboard'
+                  : 'Create Shopkeeper Account'}
+              </button>
+            </form>
+
+            <div className="mt-5 text-center border-t pt-4">
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode((prev) => (prev === 'login' ? 'signup' : 'login'));
+                  setAuthError('');
+                }}
+                className="text-xs font-bold text-indigo-600 hover:underline"
+              >
+                {authMode === 'login'
+                  ? "Don't have a shopkeeper account? Register your Dukaan"
+                  : 'Already have an account? Sign in'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {view === 'shopkeeper' && session && dbConnected && !ownedStore && (
+          <div className="max-w-lg mx-auto bg-white rounded-2xl p-8 border border-slate-200 shadow-lg mt-4">
+            <div className="flex justify-between items-center mb-4">
+              <div>
+                <h3 className="text-xl font-extrabold text-slate-900">🏪 Register Your Dukaan</h3>
+                <p className="text-xs text-slate-500">Signed in as {session.user.email}</p>
+              </div>
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="text-xs font-bold text-rose-600 hover:underline"
+              >
+                Logout
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateStore} className="space-y-4">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                  Shop Name
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g. Patel Kirana & General Store"
+                  value={newStoreName}
+                  onChange={(e) => setNewStoreName(e.target.value)}
+                  className="w-full p-3 border rounded-xl outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                    Vadodara Area
+                  </label>
+                  <select
+                    value={newStoreArea}
+                    onChange={(e) => setNewStoreArea(e.target.value)}
+                    className="w-full p-3 border rounded-xl outline-none focus:border-indigo-500"
+                  >
+                    <option value="Waghodia Road">Waghodia Road</option>
+                    <option value="Somatalav">Somatalav</option>
+                    <option value="Alkapuri">Alkapuri</option>
+                    <option value="Karelibaug">Karelibaug</option>
+                    <option value="Manjalpur">Manjalpur</option>
+                    <option value="Gotri">Gotri</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                    WhatsApp Number
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="9825012345"
+                    value={newStorePhone}
+                    onChange={(e) => setNewStorePhone(e.target.value)}
+                    className="w-full p-3 border rounded-xl outline-none focus:border-indigo-500"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                  Landmark / Full Address
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="Near Somatalav Char Rasta, Vadodara"
+                  value={newStoreAddress}
+                  onChange={(e) => setNewStoreAddress(e.target.value)}
+                  className="w-full p-3 border rounded-xl outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={creatingStore}
+                className="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold shadow-md"
+              >
+                {creatingStore ? 'Creating Store...' : 'Launch My Shopkeeper Dashboard'}
+              </button>
+            </form>
+          </div>
+        )}
+
+        {view === 'shopkeeper' && session && (!dbConnected || ownedStore) && (
           <div className="space-y-6">
+            <div className="bg-white px-5 py-3 rounded-xl border border-slate-200 shadow-sm flex flex-wrap justify-between items-center gap-2">
+              <div className="text-xs text-slate-600">
+                Logged in as <span className="font-bold text-slate-900">{session.user.email}</span> • Managing{' '}
+                <span className="font-bold text-emerald-700">{activeStoreName}</span>
+              </div>
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold"
+              >
+                Logout
+              </button>
+            </div>
+
             <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
               <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm text-center">
                 <div className="text-2xl font-extrabold text-indigo-600">{shopkeeperItems.length}</div>
@@ -788,7 +1116,9 @@ function App() {
                 <div className="text-xs text-slate-400 font-bold uppercase">In Stock</div>
               </div>
               <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm text-center">
-                <div className="text-2xl font-extrabold text-purple-600">⭐ 5.0</div>
+                <div className="text-2xl font-extrabold text-purple-600">
+                  ⭐ {ownedStore?.rating || '5.0'}
+                </div>
                 <div className="text-xs text-slate-400 font-bold uppercase">Store Rating</div>
               </div>
               <div className="bg-white p-4 rounded-xl border border-rose-200 bg-rose-50/50 shadow-sm text-center">
@@ -800,7 +1130,9 @@ function App() {
             <div className="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm">
               <div className="flex justify-between items-center">
                 <div>
-                  <h3 className="text-xl font-bold text-slate-900">📦 Live Inventory Desk (Rudra Daily Essentials)</h3>
+                  <h3 className="text-xl font-bold text-slate-900">
+                    📦 Live Inventory Desk ({activeStoreName})
+                  </h3>
                   <p className="text-xs text-slate-400">
                     Click any item's status pill to toggle In Stock / Low Stock / Out of Stock.
                   </p>
