@@ -3,7 +3,9 @@ import Tesseract from 'tesseract.js';
 import {
   FUZZY_THRESHOLD,
   similarity,
-  matchTokenWithItem,
+  matchWithMasterCatalog,
+  getLiveVisualSuggestions,
+  getFallbackProductSvg,
   calculateDistanceKm,
   formatDistance
 } from './utils/fuzzy';
@@ -42,6 +44,7 @@ function App() {
   const [dbLoading, setDbLoading] = useState(Boolean(supabase));
   const [realtimeLive, setRealtimeLive] = useState(false);
   const [remoteStores, setRemoteStores] = useState([]);
+  const [masterProducts, setMasterProducts] = useState([]);
   const [userCoords, setUserCoords] = useState(null);
   const [gpsLoading, setGpsLoading] = useState(false);
   const [cart, setCart] = useState({});
@@ -54,6 +57,10 @@ function App() {
   const [newItemInput, setNewItemInput] = useState('');
   const [newItemPrice, setNewItemPrice] = useState('');
   const [newItemUnit, setNewItemUnit] = useState('1kg');
+  const [newItemAliases, setNewItemAliases] = useState('');
+  const [newItemPhotoFile, setNewItemPhotoFile] = useState(null);
+  const [newItemPhotoPreview, setNewItemPhotoPreview] = useState('');
+  const [uploadingItem, setUploadingItem] = useState(false);
 
   // Khata Ledger
   const [khataCustomers, setKhataCustomers] = useState(() => {
@@ -107,13 +114,18 @@ function App() {
   const fetchSupabaseData = useCallback(async () => {
     if (!supabase) return;
     try {
-      const [{ data: storesData, error: sErr }, { data: itemsData, error: iErr }] =
-        await Promise.all([
-          supabase.from('stores').select('*').order('id'),
-          supabase.from('store_items').select('*').order('id', { ascending: false })
-        ]);
+      const [
+        { data: storesData, error: sErr },
+        { data: itemsData, error: iErr },
+        { data: masterData, error: mErr }
+      ] = await Promise.all([
+        supabase.from('stores').select('*').order('id'),
+        supabase.from('store_items').select('*').order('id', { ascending: false }),
+        supabase.from('master_products').select('*').order('canonical_name')
+      ]);
 
-      if (sErr || iErr) throw sErr || iErr;
+      if (sErr || iErr || mErr) throw sErr || iErr || mErr;
+      if (masterData) setMasterProducts(masterData);
 
       let matchedStoreId = FALLBACK_STORE_ID;
       if (session?.user?.id && storesData) {
@@ -174,6 +186,13 @@ function App() {
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'stores' },
+        () => {
+          void fetchSupabaseData();
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'master_products' },
         () => {
           void fetchSupabaseData();
         }
@@ -304,6 +323,22 @@ function App() {
 
   const areas = ['All', ...Array.from(new Set(allStores.map((s) => s.area)))];
 
+  const existingMasterMatch = masterProducts.find(
+    (mp) =>
+      (mp.canonical_name || '').toLowerCase().trim() === newItemInput.toLowerCase().trim()
+  );
+
+  const shopkeeperAutoSuggestions =
+    newItemInput.trim().length >= 2 && !existingMasterMatch
+      ? masterProducts
+          .filter(
+            (mp) =>
+              (mp.canonical_name || '').toLowerCase().includes(newItemInput.toLowerCase().trim()) ||
+              (mp.local_aliases || '').toLowerCase().includes(newItemInput.toLowerCase().trim())
+          )
+          .slice(0, 4)
+      : [];
+
   const filteredStores = sortedStores.filter((store) => {
     if (selectedArea !== 'All' && store.area !== selectedArea) return false;
 
@@ -318,13 +353,15 @@ function App() {
 
     if (searchMode === 'and') {
       return tokens.every((tok) =>
-        availableItems.some((item) => matchTokenWithItem(tok, item.name))
+        availableItems.some((item) => matchWithMasterCatalog(tok, item.name, masterProducts))
       );
     }
     return tokens.some((tok) =>
-      availableItems.some((item) => matchTokenWithItem(tok, item.name))
+      availableItems.some((item) => matchWithMasterCatalog(tok, item.name, masterProducts))
     );
   });
+
+  const visualSuggestions = getLiveVisualSuggestions(searchQuery, masterProducts, allStores);
 
   const detectLocation = () => {
     if (!navigator.geolocation) {
@@ -455,36 +492,113 @@ function App() {
     recognition.start();
   };
 
+  const handleSelectMasterSuggestion = (mp) => {
+    setNewItemInput(mp.canonical_name);
+    if (mp.default_unit) setNewItemUnit(mp.default_unit);
+    if (newItemPhotoPreview) URL.revokeObjectURL(newItemPhotoPreview);
+    setNewItemPhotoFile(null);
+    setNewItemPhotoPreview('');
+    setNewItemAliases('');
+  };
+
+  const handleProductPhotoChange = (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (newItemPhotoPreview) URL.revokeObjectURL(newItemPhotoPreview);
+    setNewItemPhotoFile(file);
+    setNewItemPhotoPreview(URL.createObjectURL(file));
+  };
+
   const handleAddItem = async (e) => {
     e.preventDefault();
-    if (!newItemInput.trim()) return;
+    const cleanName = newItemInput.trim();
+    if (!cleanName) return;
+
+    setUploadingItem(true);
     const price = parseFloat(newItemPrice) || 50;
-    const newItem = {
-      store_id: activeStoreId,
-      name: newItemInput.trim(),
-      price,
-      unit: newItemUnit.trim() || '1 unit',
-      status: 'in_stock'
-    };
+    const unit = newItemUnit.trim() || '1 unit';
+    let masterProductId = existingMasterMatch?.id || null;
+    let resolvedImageUrl = existingMasterMatch?.image_url || null;
 
-    setNewItemInput('');
-    setNewItemPrice('');
+    try {
+      if (!existingMasterMatch && dbConnected && supabase && session?.user?.id) {
+        if (newItemPhotoFile) {
+          const ext = newItemPhotoFile.name.split('.').pop() || 'jpg';
+          const filePath = `${session.user.id}/${Date.now()}.${ext}`;
+          const { error: uploadErr } = await supabase.storage
+            .from('product-images')
+            .upload(filePath, newItemPhotoFile, { upsert: true });
 
-    if (dbConnected && supabase) {
-      const { data, error } = await supabase
-        .from('store_items')
-        .insert([newItem])
-        .select()
-        .single();
-      if (!error && data) {
-        setShopkeeperItems((prev) => [data, ...prev]);
-        return;
-      } else if (error) {
-        alert(`Permission error: ${error.message}`);
-        return;
+          if (uploadErr) {
+            alert(`Could not upload product photo: ${uploadErr.message}`);
+            return;
+          }
+
+          const { data: pubData } = supabase.storage
+            .from('product-images')
+            .getPublicUrl(filePath);
+          resolvedImageUrl = pubData?.publicUrl || null;
+        }
+
+        const { data: createdMaster, error: masterErr } = await supabase
+          .from('master_products')
+          .insert([
+            {
+              canonical_name: cleanName,
+              local_aliases: newItemAliases.trim(),
+              default_unit: unit,
+              image_url: resolvedImageUrl,
+              created_by: session.user.id
+            }
+          ])
+          .select()
+          .single();
+
+        if (masterErr || !createdMaster) {
+          alert(`Could not add product to the shared catalog: ${masterErr?.message || 'No product was returned.'}`);
+          return;
+        }
+
+        masterProductId = createdMaster.id;
+        resolvedImageUrl = createdMaster.image_url || resolvedImageUrl;
+        setMasterProducts((prev) => [...prev, createdMaster]);
       }
+
+      const newItem = {
+        store_id: activeStoreId,
+        master_product_id: masterProductId,
+        name: existingMasterMatch ? existingMasterMatch.canonical_name : cleanName,
+        price,
+        unit,
+        image_url: resolvedImageUrl,
+        status: 'in_stock'
+      };
+
+      if (dbConnected && supabase) {
+        const { data, error } = await supabase
+          .from('store_items')
+          .insert([newItem])
+          .select()
+          .single();
+        if (error || !data) {
+          alert(`Could not add item: ${error?.message || 'No item was returned.'}`);
+          return;
+        }
+        setShopkeeperItems((prev) => [data, ...prev]);
+      } else {
+        setShopkeeperItems((prev) => [{ id: Date.now(), ...newItem }, ...prev]);
+      }
+
+      setNewItemInput('');
+      setNewItemPrice('');
+      setNewItemAliases('');
+      if (newItemPhotoPreview) URL.revokeObjectURL(newItemPhotoPreview);
+      setNewItemPhotoFile(null);
+      setNewItemPhotoPreview('');
+    } finally {
+      setUploadingItem(false);
     }
-    setShopkeeperItems((prev) => [{ id: Date.now(), ...newItem }, ...prev]);
   };
 
   const cycleItemStatus = async (idx) => {
@@ -753,6 +867,47 @@ function App() {
                 className="w-full p-4 mt-4 border-2 border-indigo-500 rounded-xl text-lg focus:outline-none focus:ring-4 focus:ring-indigo-100"
               />
 
+              {visualSuggestions.length > 0 && (
+                <div className="mt-3 bg-indigo-50/70 border border-indigo-100 rounded-xl p-3">
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-[11px] font-extrabold uppercase tracking-wide text-indigo-700">
+                      ✨ Visual Match Suggestions (Tap to pick exact item)
+                    </span>
+                    <span className="text-[11px] text-slate-400">
+                      Matches typos, Hindi & Gujarati names
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2.5">
+                    {visualSuggestions.map((sug) => (
+                      <button
+                        key={sug.id}
+                        type="button"
+                        onClick={() => setSearchQuery(sug.name)}
+                        className="group text-left rounded-xl border border-slate-200 hover:border-indigo-400 p-2 transition-all bg-white hover:shadow-md"
+                      >
+                        <img
+                          src={sug.image}
+                          alt={sug.name}
+                          className="w-full h-16 object-cover rounded-lg mb-1.5 bg-slate-50"
+                        />
+                        <div className="font-bold text-xs text-slate-900 truncate group-hover:text-indigo-700">
+                          {sug.name}
+                        </div>
+                        <div className="text-[10px] text-slate-500 truncate">{sug.localAliases}</div>
+                        <div className="mt-1 flex items-center justify-between text-[10px] font-bold">
+                          <span className="text-emerald-700">
+                            {sug.inStockStores} {sug.inStockStores === 1 ? 'shop' : 'shops'}
+                          </span>
+                          {sug.minPrice > 0 && (
+                            <span className="text-slate-600">from ₹{sug.minPrice}</span>
+                          )}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap gap-1.5">
                   {areas.map((area) => (
@@ -897,7 +1052,9 @@ function App() {
                               .map((item, i) => {
                                 const isMatched =
                                   queryTokens.length > 0 &&
-                                  queryTokens.some((t) => matchTokenWithItem(t, item.name));
+                                  queryTokens.some((t) =>
+                                    matchWithMasterCatalog(t, item.name, masterProducts)
+                                  );
                                 const isSelected = storeCart.some((c) => c.name === item.name);
                                 const isOut = item.status === 'out_of_stock';
 
@@ -1179,36 +1336,111 @@ function App() {
                 </button>
               </div>
 
-              <form onSubmit={handleAddItem} className="mt-4 grid grid-cols-1 sm:grid-cols-4 gap-2">
-                <input
-                  type="text"
-                  placeholder="Item name (e.g. Basmati Rice)"
-                  value={newItemInput}
-                  onChange={(e) => setNewItemInput(e.target.value)}
-                  className="sm:col-span-2 p-2.5 border rounded-xl focus:border-emerald-500 outline-none"
-                />
-                <input
-                  type="number"
-                  placeholder="Price (₹)"
-                  value={newItemPrice}
-                  onChange={(e) => setNewItemPrice(e.target.value)}
-                  className="p-2.5 border rounded-xl focus:border-emerald-500 outline-none"
-                />
-                <div className="flex gap-2">
+              <form onSubmit={handleAddItem} className="mt-4 space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
                   <input
                     type="text"
-                    placeholder="Unit (1kg)"
-                    value={newItemUnit}
-                    onChange={(e) => setNewItemUnit(e.target.value)}
-                    className="w-24 p-2.5 border rounded-xl focus:border-emerald-500 outline-none"
+                    placeholder="Item name (e.g. Amul Gold Milk, Balaji Wafers)"
+                    value={newItemInput}
+                    onChange={(e) => setNewItemInput(e.target.value)}
+                    className="sm:col-span-2 p-2.5 border rounded-xl focus:border-emerald-500 outline-none"
                   />
-                  <button
-                    type="submit"
-                    className="flex-1 px-4 py-2 rounded-xl bg-indigo-600 text-white font-bold hover:bg-indigo-500"
-                  >
-                    + Add
-                  </button>
+                  <input
+                    type="number"
+                    placeholder="Price (₹)"
+                    value={newItemPrice}
+                    onChange={(e) => setNewItemPrice(e.target.value)}
+                    className="p-2.5 border rounded-xl focus:border-emerald-500 outline-none"
+                  />
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      placeholder="Unit (1kg)"
+                      value={newItemUnit}
+                      onChange={(e) => setNewItemUnit(e.target.value)}
+                      className="w-24 p-2.5 border rounded-xl focus:border-emerald-500 outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={uploadingItem}
+                      className="flex-1 px-4 py-2 rounded-xl bg-indigo-600 text-white font-bold hover:bg-indigo-500 disabled:opacity-60"
+                    >
+                      {uploadingItem ? 'Saving...' : '+ Add'}
+                    </button>
+                  </div>
                 </div>
+
+                {shopkeeperAutoSuggestions.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2 bg-slate-50 p-2.5 rounded-xl border border-slate-200">
+                    <span className="text-[11px] font-bold text-slate-500">
+                      Existing catalog match:
+                    </span>
+                    {shopkeeperAutoSuggestions.map((mp) => (
+                      <button
+                        key={mp.id}
+                        type="button"
+                        onClick={() => handleSelectMasterSuggestion(mp)}
+                        className="flex items-center gap-1.5 bg-white border border-indigo-200 hover:border-indigo-500 px-2.5 py-1 rounded-lg text-xs font-semibold text-slate-800 shadow-sm"
+                      >
+                        <img
+                          src={mp.image_url || getFallbackProductSvg(mp.canonical_name)}
+                          alt={mp.canonical_name}
+                          className="w-5 h-5 rounded object-cover"
+                        />
+                        <span>{mp.canonical_name}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {existingMasterMatch && (
+                  <div className="flex items-center gap-3 bg-emerald-50 border border-emerald-200 p-2.5 rounded-xl">
+                    <img
+                      src={
+                        existingMasterMatch.image_url ||
+                        getFallbackProductSvg(existingMasterMatch.canonical_name)
+                      }
+                      alt={existingMasterMatch.canonical_name}
+                      className="w-10 h-10 rounded-lg object-cover border bg-white"
+                    />
+                    <div className="text-xs">
+                      <span className="font-bold text-emerald-800">
+                        ✓ Shared Catalog Match ({existingMasterMatch.canonical_name})
+                      </span>
+                      <p className="text-emerald-700">
+                        Photo & search aliases already linked—no need to re-upload!
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                {newItemInput.trim().length >= 2 && !existingMasterMatch && (
+                  <div className="flex flex-wrap items-center gap-3 bg-indigo-50/70 border border-indigo-200 p-3 rounded-xl">
+                    <label className="bg-white border border-indigo-300 hover:border-indigo-500 text-indigo-700 text-xs font-bold px-3 py-2 rounded-lg cursor-pointer shadow-sm">
+                      📷 {newItemPhotoFile ? 'Change Photo' : 'Upload Product Photo (Once for All Stores)'}
+                      <input
+                        type="file"
+                        accept="image/*"
+                        onChange={handleProductPhotoChange}
+                        className="hidden"
+                      />
+                    </label>
+                    {newItemPhotoPreview && (
+                      <img
+                        src={newItemPhotoPreview}
+                        alt="Preview"
+                        className="w-10 h-10 rounded-lg object-cover border bg-white"
+                      />
+                    )}
+                    <input
+                      type="text"
+                      placeholder="Optional Hindi/Gujarati names (e.g. dahi, દહીં)"
+                      value={newItemAliases}
+                      onChange={(e) => setNewItemAliases(e.target.value)}
+                      className="flex-1 min-w-[200px] text-xs p-2 border rounded-lg bg-white outline-none"
+                    />
+                  </div>
+                )}
               </form>
 
               <div className="mt-5 grid sm:grid-cols-2 md:grid-cols-3 gap-2.5">
