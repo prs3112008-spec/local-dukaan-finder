@@ -62,6 +62,15 @@ function App() {
   const [realtimeLive, setRealtimeLive] = useState(false);
   const [remoteStores, setRemoteStores] = useState([]);
   const [masterProducts, setMasterProducts] = useState([]);
+  const [demandRequests, setDemandRequests] = useState([]);
+  const [demandItemName, setDemandItemName] = useState('');
+  const [demandQty, setDemandQty] = useState(2);
+  const [demandUnit, setDemandUnit] = useState('unit');
+  const [demandFrequency, setDemandFrequency] = useState('once');
+  const [demandTargetStoreId, setDemandTargetStoreId] = useState(null);
+  const [demandSubmittedBanner, setDemandSubmittedBanner] = useState('');
+  const [submittingDemand, setSubmittingDemand] = useState(false);
+  const [demandAnalyticsTab, setDemandAnalyticsTab] = useState('store');
   const [userCoords, setUserCoords] = useState(null);
   const [gpsLoading, setGpsLoading] = useState(false);
   const [cart, setCart] = useState({});
@@ -162,15 +171,22 @@ function App() {
       const [
         { data: storesData, error: sErr },
         { data: itemsData, error: iErr },
-        { data: masterData, error: mErr }
+        { data: masterData, error: mErr },
+        { data: demandData, error: dErr }
       ] = await Promise.all([
         supabase.from('stores').select('*').order('id'),
         supabase.from('store_items').select('*').order('id', { ascending: false }),
-        supabase.from('master_products').select('*').order('canonical_name')
+        supabase.from('master_products').select('*').order('canonical_name'),
+        supabase
+          .from('demand_requests')
+          .select('*')
+          .eq('status', 'open')
+          .order('created_at', { ascending: false })
       ]);
 
-      if (sErr || iErr || mErr) throw sErr || iErr || mErr;
+      if (sErr || iErr || mErr || dErr) throw sErr || iErr || mErr || dErr;
       if (masterData) setMasterProducts(masterData);
+      if (demandData) setDemandRequests(demandData);
 
       let matchedStoreId = FALLBACK_STORE_ID;
       if (session?.user?.id && storesData) {
@@ -259,6 +275,13 @@ function App() {
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'master_products' },
+        () => {
+          void fetchSupabaseData();
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'demand_requests' },
         () => {
           void fetchSupabaseData();
         }
@@ -504,6 +527,146 @@ function App() {
   });
 
   const visualSuggestions = getLiveVisualSuggestions(searchQuery, masterProducts, allStores);
+
+  const openRequestForStore = (store, prefillItem = '') => {
+    setDemandTargetStoreId(store?.id || null);
+    setDemandItemName(prefillItem || searchQuery.trim() || '');
+    setDemandQty(2);
+    setDemandUnit('unit');
+    setDemandFrequency('once');
+    setDemandSubmittedBanner('');
+  };
+
+  const handleSubmitDemandRequest = async (e) => {
+    e.preventDefault();
+    const cleanName = (demandItemName || searchQuery).trim();
+    if (!cleanName) return;
+
+    setSubmittingDemand(true);
+    setDemandSubmittedBanner('');
+
+    const matchedMaster = masterProducts.find(
+      (mp) => (mp.canonical_name || '').toLowerCase().trim() === cleanName.toLowerCase()
+    );
+    const targetStore = allStores.find((store) => store.id === demandTargetStoreId);
+    const resolvedArea =
+      targetStore?.area || (selectedArea && selectedArea !== 'All' ? selectedArea : 'Vadodara');
+
+    const payload = {
+      master_product_id: matchedMaster?.id || null,
+      store_id: demandTargetStoreId || null,
+      item_name: matchedMaster ? matchedMaster.canonical_name : cleanName,
+      area: resolvedArea,
+      requested_qty: Math.max(1, Number(demandQty) || 1),
+      unit: (demandUnit || matchedMaster?.default_unit || 'unit').trim() || 'unit',
+      frequency: demandFrequency,
+      request_type: 'explicit',
+      status: 'open'
+    };
+
+    try {
+      if (dbConnected && supabase) {
+        const { data, error } = await supabase
+          .from('demand_requests')
+          .insert([payload])
+          .select()
+          .single();
+
+        if (error) {
+          alert(`Could not send request: ${error.message}`);
+          return;
+        }
+        if (!data) {
+          alert('Could not send request: the database returned no saved request.');
+          return;
+        }
+        setDemandRequests((prev) => [data, ...prev]);
+      } else {
+        setDemandRequests((prev) => [
+          { id: Date.now(), created_at: new Date().toISOString(), ...payload },
+          ...prev
+        ]);
+      }
+
+      setDemandSubmittedBanner(
+        `✓ Requested ${payload.requested_qty} ${payload.unit} of "${payload.item_name}" (${
+          targetStore ? targetStore.name : resolvedArea
+        }). Shopkeepers will see this on their Bulk-Stock Demand Board!`
+      );
+      setDemandItemName('');
+      setDemandTargetStoreId(null);
+    } finally {
+      setSubmittingDemand(false);
+    }
+  };
+
+  const handleMarkDemandStocked = async (itemNameLower) => {
+    const matchingIds = demandRequests
+      .filter((req) => {
+        const sameItem = (req.item_name || '').toLowerCase().trim() === itemNameLower;
+        if (!sameItem) return false;
+        if (demandAnalyticsTab === 'store') {
+          return req.store_id === activeStoreId;
+        }
+        return true;
+      })
+      .map((request) => request.id);
+
+    if (matchingIds.length === 0) return;
+
+    if (dbConnected && supabase) {
+      const { error } = await supabase
+        .from('demand_requests')
+        .update({ status: 'stocked' })
+        .in('id', matchingIds);
+
+      if (error) {
+        alert(`Could not update demand status: ${error.message}`);
+        return;
+      }
+    }
+
+    setDemandRequests((prev) => prev.filter((request) => !matchingIds.includes(request.id)));
+  };
+
+  const activeStoreObj = allStores.find((store) => store.id === activeStoreId);
+  const activeStoreArea = (activeStoreObj?.area || '').toLowerCase().trim();
+
+  const filteredDemandRows = demandRequests.filter((request) => {
+    if (demandAnalyticsTab === 'store') {
+      return request.store_id === activeStoreId;
+    }
+    if (!activeStoreArea) return true;
+    const requestArea = (request.area || '').toLowerCase().trim();
+    return (
+      requestArea === activeStoreArea ||
+      requestArea === 'vadodara' ||
+      requestArea === 'all vadodara'
+    );
+  });
+
+  const aggregatedDemandList = Object.values(
+    filteredDemandRows.reduce((acc, request) => {
+      const key = (request.item_name || '').toLowerCase().trim();
+      if (!key) return acc;
+      if (!acc[key]) {
+        acc[key] = {
+          key,
+          itemName: request.item_name,
+          totalQty: 0,
+          requestCount: 0,
+          weeklyCount: 0,
+          unit: request.unit || 'unit'
+        };
+      }
+      acc[key].totalQty += Number(request.requested_qty) || 1;
+      acc[key].requestCount += 1;
+      if (request.frequency === 'weekly') acc[key].weeklyCount += 1;
+      return acc;
+    }, {})
+  ).sort((a, b) => b.totalQty - a.totalQty);
+
+  const maxDemandQty = aggregatedDemandList[0]?.totalQty || 1;
 
   const detectLocation = () => {
     if (!navigator.geolocation) {
@@ -1248,12 +1411,19 @@ function App() {
                         </div>
                       </div>
 
-                      <div className="grid grid-cols-2 gap-2 mt-5">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 mt-5">
                         <button
                           onClick={() => sendWhatsAppOrder(store)}
                           className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-2.5 rounded-xl text-xs transition-all shadow-sm"
                         >
                           💬 {storeCart.length > 0 ? `Order (${storeCart.length} • ₹${basketTotal})` : 'Ask on WhatsApp'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openRequestForStore(store, searchQuery)}
+                          className="px-3 py-2 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-bold transition"
+                        >
+                          🙋 Request Item
                         </button>
                         <button
                           onClick={() => openGoogleMaps(store.lat, store.lng)}
@@ -1266,6 +1436,89 @@ function App() {
                   );
                 })}
               </div>
+            )}
+          </div>
+        )}
+
+        {view === 'customer' && (
+          <div className="mt-5 bg-amber-50/80 border border-amber-200 rounded-2xl p-4 shadow-sm">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+              <div>
+                <h3 className="text-sm font-extrabold text-amber-950">
+                  🙋 Can’t find an item or need bulk quantity? Request it for Vadodara shopkeepers
+                </h3>
+                <p className="text-xs text-amber-800">
+                  {demandTargetStoreId
+                    ? `Requesting directly from: ${
+                        allStores.find((store) => store.id === demandTargetStoreId)?.name ||
+                        'Selected Store'
+                      }`
+                    : 'Your request appears live on neighborhood shopkeepers’ Bulk-Stock Demand Boards.'}
+                </p>
+              </div>
+              {demandTargetStoreId && (
+                <button
+                  type="button"
+                  onClick={() => setDemandTargetStoreId(null)}
+                  className="text-xs font-bold text-amber-800 underline"
+                >
+                  Switch to All Nearby Shops
+                </button>
+              )}
+            </div>
+
+            <form
+              onSubmit={handleSubmitDemandRequest}
+              className="grid grid-cols-1 sm:grid-cols-12 gap-2 mt-3"
+            >
+              <input
+                type="text"
+                required
+                placeholder="Item needed (e.g. Amul Masti Dahi, Sugar-Free Biscuits)"
+                value={demandItemName || searchQuery}
+                onChange={(e) => setDemandItemName(e.target.value)}
+                className="sm:col-span-5 p-2.5 text-sm border border-amber-300 rounded-xl bg-white outline-none focus:border-amber-500"
+              />
+              <input
+                type="number"
+                min={1}
+                max={500}
+                value={demandQty}
+                onChange={(e) => setDemandQty(e.target.value)}
+                placeholder="Qty"
+                className="sm:col-span-2 p-2.5 text-sm border border-amber-300 rounded-xl bg-white outline-none"
+              />
+              <input
+                type="text"
+                value={demandUnit}
+                onChange={(e) => setDemandUnit(e.target.value)}
+                placeholder="Unit (kg / pack)"
+                className="sm:col-span-2 p-2.5 text-sm border border-amber-300 rounded-xl bg-white outline-none"
+              />
+              <select
+                value={demandFrequency}
+                onChange={(e) => setDemandFrequency(e.target.value)}
+                className="sm:col-span-3 p-2.5 text-sm border border-amber-300 rounded-xl bg-white outline-none font-semibold text-slate-700"
+              >
+                <option value="once">One-time need</option>
+                <option value="weekly">Weekly regular</option>
+              </select>
+              <button
+                type="submit"
+                disabled={submittingDemand}
+                className="sm:col-span-12 py-2.5 px-4 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-sm font-bold transition disabled:opacity-60"
+              >
+                {submittingDemand ? 'Sending Request...' : '📣 Send Demand Request to Shopkeepers'}
+              </button>
+            </form>
+
+            {demandSubmittedBanner && (
+              <p
+                aria-live="polite"
+                className="mt-3 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl p-2.5"
+              >
+                {demandSubmittedBanner}
+              </p>
             )}
           </div>
         )}
@@ -1806,6 +2059,106 @@ function App() {
                   </div>
                 ))}
               </div>
+            </div>
+
+            <div className="mt-6 bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
+                <div>
+                  <h3 className="text-lg font-extrabold text-slate-900">
+                    📊 Customer Demand & Bulk-Stock Analytics
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    See what Vadodara customers are asking for right now so you can buy exact quantities in bulk.
+                  </p>
+                </div>
+
+                <div className="inline-flex rounded-xl bg-slate-100 p-1">
+                  <button
+                    type="button"
+                    onClick={() => setDemandAnalyticsTab('store')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${
+                      demandAnalyticsTab === 'store'
+                        ? 'bg-indigo-600 text-white shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    My Dukaan Requests (
+                    {demandRequests.filter((request) => request.store_id === activeStoreId).length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDemandAnalyticsTab('area')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${
+                      demandAnalyticsTab === 'area'
+                        ? 'bg-indigo-600 text-white shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Neighborhood Trends ({activeStoreObj?.area || 'Vadodara'})
+                  </button>
+                </div>
+              </div>
+
+              {aggregatedDemandList.length === 0 ? (
+                <div className="py-8 text-center text-sm text-slate-500">
+                  No open customer demand requests yet for{' '}
+                  <strong>
+                    {demandAnalyticsTab === 'store'
+                      ? activeStoreObj?.name
+                      : activeStoreObj?.area || 'your area'}
+                  </strong>
+                  . When customers request missing or bulk items, live demand bars will appear here.
+                </div>
+              ) : (
+                <div className="mt-4 space-y-3">
+                  {aggregatedDemandList.map((row) => {
+                    const widthPercent = Math.max(
+                      12,
+                      Math.round((row.totalQty / maxDemandQty) * 100)
+                    );
+                    return (
+                      <div
+                        key={row.key}
+                        className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <span className="font-extrabold text-sm text-slate-900">
+                              {row.itemName}
+                            </span>
+                            <span className="ml-2 text-xs font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-full">
+                              Total Demand: {row.totalQty} {row.unit}
+                            </span>
+                            <span className="ml-2 text-xs text-slate-500">
+                              ({row.requestCount}{' '}
+                              {row.requestCount === 1 ? 'customer' : 'customers'}
+                              {row.weeklyCount > 0
+                                ? ` • ${row.weeklyCount} weekly recurring`
+                                : ''}
+                              )
+                            </span>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => void handleMarkDemandStocked(row.key)}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition"
+                          >
+                            ✓ Mark Stocked
+                          </button>
+                        </div>
+
+                        <div className="w-full h-3 bg-slate-200 rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-gradient-to-r from-indigo-500 to-emerald-500 rounded-full transition-all duration-500"
+                            style={{ width: `${widthPercent}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             <div className="bg-gradient-to-br from-amber-50 to-orange-50 rounded-2xl p-6 border-2 border-amber-200 shadow-md">
