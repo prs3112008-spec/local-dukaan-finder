@@ -78,6 +78,19 @@ function readKhataEntries() {
   }
 }
 
+function normalizeKhataPhone(value = '') {
+  return String(value).replace(/\D/g, '').slice(0, 10);
+}
+
+function generateKhataOtp() {
+  if (!window.crypto?.getRandomValues) {
+    throw new Error('Secure OTP generation is unavailable in this browser.');
+  }
+  const values = new Uint32Array(1);
+  window.crypto.getRandomValues(values);
+  return String(values[0] % 10000).padStart(4, '0');
+}
+
 function escapeHtml(value) {
   return String(value ?? '').replace(/[&<>"']/g, (character) => {
     const entities = {
@@ -180,6 +193,10 @@ function App() {
   );
   const [newCustomerName, setNewCustomerName] = useState('');
   const [newCustomerPhone, setNewCustomerPhone] = useState('');
+  const [verifiedNewCustomerPhone, setVerifiedNewCustomerPhone] = useState('');
+  const [customerPhoneDrafts, setCustomerPhoneDrafts] = useState({});
+  const [khataOtpSessions, setKhataOtpSessions] = useState({});
+  const [khataOtpInputs, setKhataOtpInputs] = useState({});
   const [transactionAmount, setTransactionAmount] = useState('');
   const [selectedCustomerId, setSelectedCustomerId] = useState('');
 
@@ -1373,18 +1390,148 @@ function App() {
   };
 
   const totalKhataBalance = khataCustomers.reduce((acc, curr) => acc + Number(curr.balance), 0);
+  const newCustomerPhoneVerified = Boolean(
+    newCustomerPhone &&
+      normalizeKhataPhone(newCustomerPhone) === verifiedNewCustomerPhone
+  );
+
+  const clearKhataOtp = (key) => {
+    setKhataOtpSessions((previous) => {
+      const next = { ...previous };
+      delete next[key];
+      return next;
+    });
+    setKhataOtpInputs((previous) => {
+      const next = { ...previous };
+      delete next[key];
+      return next;
+    });
+  };
+
+  const handleKhataPhoneChange = (key, value, onChange) => {
+    onChange(normalizeKhataPhone(value));
+    clearKhataOtp(key);
+    if (key === 'new-customer') {
+      setVerifiedNewCustomerPhone('');
+    }
+  };
+
+  const handleSendKhataOtp = (key, phoneValue) => {
+    const phone = normalizeKhataPhone(phoneValue);
+    if (phone.length !== 10) {
+      alert('Enter a valid 10-digit mobile number first.');
+      return;
+    }
+
+    let otp;
+    try {
+      otp = generateKhataOtp();
+    } catch (error) {
+      alert(error.message);
+      return;
+    }
+
+    const storeName = activeStoreObj?.name || activeStoreName;
+    const message = `${storeName} — Your Khata verification OTP is ${otp}. Tell this code to the shopkeeper to verify your number.`;
+    const whatsappWindow = window.open(
+      `https://wa.me/91${phone}?text=${encodeURIComponent(message)}`,
+      '_blank'
+    );
+    if (!whatsappWindow) {
+      alert('Allow pop-ups to open WhatsApp and send the verification code.');
+      return;
+    }
+
+    setKhataOtpSessions((previous) => ({
+      ...previous,
+      [key]: { code: otp, phone, expiresAt: Date.now() + 5 * 60 * 1000, attempts: 0 }
+    }));
+    setKhataOtpInputs((previous) => ({ ...previous, [key]: '' }));
+  };
+
+  const handleVerifyKhataOtp = async (key, phoneValue, customer = null) => {
+    const phone = normalizeKhataPhone(phoneValue);
+    const otpSession = khataOtpSessions[key];
+    if (!otpSession || otpSession.phone !== phone) {
+      alert('Send a new OTP to this mobile number before verifying.');
+      return;
+    }
+    if (Date.now() > otpSession.expiresAt) {
+      clearKhataOtp(key);
+      alert('This OTP has expired. Send a new one to continue.');
+      return;
+    }
+    if (!/^\d{4}$/.test(khataOtpInputs[key] || '') || khataOtpInputs[key] !== otpSession.code) {
+      const attempts = otpSession.attempts + 1;
+      if (attempts >= 5) {
+        clearKhataOtp(key);
+        alert('Too many incorrect attempts. Send a new OTP to continue.');
+        return;
+      }
+      setKhataOtpSessions((previous) => ({
+        ...previous,
+        [key]: { ...otpSession, attempts }
+      }));
+      alert('The OTP does not match. Check the code with the customer and try again.');
+      return;
+    }
+
+    if (supabase && !dbConnected) {
+      alert('Reconnect to the live database before saving phone verification.');
+      return;
+    }
+
+    if (customer && dbConnected && supabase) {
+      const { data, error } = await supabase
+        .from('khata_customers')
+        .update({
+          phone,
+          phone_verified: true,
+          updated_at: new Date().toISOString()
+        })
+        .eq('id', customer.id)
+        .select('*')
+        .single();
+      if (error || !data) {
+        alert(`Could not verify customer phone: ${error?.message || 'Customer was not updated.'}`);
+        return;
+      }
+      setKhataCustomers((previous) =>
+        previous.map((entry) => (entry.id === customer.id ? data : entry))
+      );
+    } else if (customer) {
+      setKhataCustomers((previous) =>
+        previous.map((entry) =>
+          entry.id === customer.id ? { ...entry, phone, phone_verified: true } : entry
+        )
+      );
+    } else {
+      setVerifiedNewCustomerPhone(phone);
+    }
+
+    clearKhataOtp(key);
+  };
 
   const handleAddCustomer = async (e) => {
     e.preventDefault();
     if (!newCustomerName.trim()) return;
+    const phone = normalizeKhataPhone(newCustomerPhone);
+    if (newCustomerPhone && phone.length !== 10) {
+      alert('Enter a valid 10-digit mobile number or leave the phone field empty.');
+      return;
+    }
     const payload = {
       store_id: activeStoreId,
       name: newCustomerName.trim(),
-      phone: newCustomerPhone.trim(),
-      balance: 0
+      phone,
+      phone_verified: Boolean(
+        phone &&
+          verifiedNewCustomerPhone === phone &&
+          (!supabase || dbConnected)
+      ),
+      balance: 0,
+      transactions: []
     };
-    setNewCustomerName('');
-    setNewCustomerPhone('');
 
     if (dbConnected && supabase) {
       const { data, error } = await supabase
@@ -1394,13 +1541,18 @@ function App() {
         .single();
       if (!error && data) {
         setKhataCustomers((prev) => [...prev, data]);
-        return;
-      } else if (error) {
-        alert(`Could not add Khata customer: ${error.message}`);
+      } else {
+        alert(`Could not add Khata customer: ${error?.message || 'Customer was not created.'}`);
         return;
       }
+    } else {
+      setKhataCustomers((prev) => [...prev, { id: Date.now(), ...payload }]);
     }
-    setKhataCustomers((prev) => [...prev, { id: Date.now(), ...payload }]);
+
+    setNewCustomerName('');
+    setNewCustomerPhone('');
+    setVerifiedNewCustomerPhone('');
+    clearKhataOtp('new-customer');
   };
 
   const handleUpdateBalance = async (type) => {
@@ -1413,31 +1565,56 @@ function App() {
     const balance = Math.max(0, Number(target.balance) || 0);
     const recordedAmount = type === 'add' ? amt : Math.min(amt, balance);
     const updated = Math.max(0, type === 'add' ? balance + amt : balance - amt);
+    const customerKey = `${activeStoreId}:${target.id}`;
+    const transactionDate = new Date().toISOString();
+    const existingEntries = getKhataEntries(target).map((entry) => {
+      const entryBalance = Number(entry?.balanceAfter ?? entry?.balance_after);
+      const entryAmount = Number(entry?.amount);
+      return {
+        date: entry?.date || entry?.created_at || entry?.timestamp || transactionDate,
+        label: getKhataEntryLabel(entry),
+        amount: Number.isFinite(entryAmount) ? entryAmount : 0,
+        balanceAfter: Number.isFinite(entryBalance) ? entryBalance : balance
+      };
+    });
+    const nextTransactions = [
+      ...existingEntries,
+      {
+        date: transactionDate,
+        label: type === 'add' ? 'Udhaar given' : 'Cash payment received',
+        amount: recordedAmount,
+        balanceAfter: updated
+      }
+    ].slice(-50);
 
     if (dbConnected && supabase) {
-      const { error } = await supabase
+      const { data, error } = await supabase
         .from('khata_customers')
-        .update({ balance: updated, updated_at: new Date().toISOString() })
-        .eq('id', custId)
-        .select('id')
+        .update({
+          balance: updated,
+          transactions: nextTransactions,
+          updated_at: transactionDate
+        })
+        .eq('id', target.id)
+        .select('*')
         .single();
-      if (error) {
-        alert(`Could not update Khata balance: ${error.message}`);
+      if (error || !data) {
+        alert(`Could not update Khata balance: ${error?.message || 'Customer was not updated.'}`);
         return;
       }
     }
 
     const entry = {
-      kind: type === 'add' ? 'udhaar' : 'cash_payment',
-      description: type === 'add' ? 'Udhaar given' : 'Cash payment received',
+      date: transactionDate,
+      label: type === 'add' ? 'Udhaar given' : 'Cash payment received',
       amount: recordedAmount,
-      balance_after: updated,
-      created_at: new Date().toISOString()
+      balanceAfter: updated
     };
-    const customerKey = `${activeStoreId}:${target.id}`;
     setKhataCustomers((prev) =>
       prev.map((customer) =>
-        customer.id === custId ? { ...customer, balance: updated } : customer
+        customer.id === target.id
+          ? { ...customer, balance: updated, transactions: nextTransactions }
+          : customer
       )
     );
     setKhataEntries((prev) => ({
@@ -1449,6 +1626,13 @@ function App() {
 
   const getKhataEntries = (customer) => {
     const customerKey = `${activeStoreId}:${customer.id}`;
+    if (Array.isArray(customer.transactions) && customer.transactions.length > 0) {
+      const persistedEntries = customer.transactions.filter(
+        (entry) => entry && typeof entry === 'object' && !Array.isArray(entry)
+      );
+      if (persistedEntries.length > 0) return persistedEntries;
+    }
+
     const storedEntries = khataEntries[customerKey];
     if (Array.isArray(storedEntries) && storedEntries.length > 0) {
       return storedEntries.filter(
@@ -1463,10 +1647,23 @@ function App() {
       customer.entries
     ]) {
       if (Array.isArray(entries)) {
-        return entries.filter(
+        const validEntries = entries.filter(
           (entry) => typeof entry === 'string' || (entry && typeof entry === 'object')
         );
+        if (validEntries.length > 0) return validEntries;
       }
+    }
+
+    const openingBalance = Number(customer.balance);
+    if (openingBalance > 0) {
+      return [
+        {
+          date: customer.created_at || '',
+          label: 'Opening balance',
+          amount: openingBalance,
+          balanceAfter: openingBalance
+        }
+      ];
     }
     return [];
   };
@@ -1489,8 +1686,8 @@ function App() {
           )
           .join(', ')
       : '';
-    if (entry.description || entry.item_name || entry.item || items || entry.note) {
-      return entry.description || entry.item_name || entry.item || items || entry.note;
+    if (entry.label || entry.description || entry.item_name || entry.item || items || entry.note) {
+      return entry.label || entry.description || entry.item_name || entry.item || items || entry.note;
     }
     if (entry.kind === 'cash_payment' || entry.type === 'payment' || entry.type === 'subtract') {
       return 'Cash payment received';
@@ -1503,7 +1700,7 @@ function App() {
 
   const getKhataEntryDate = (entry) => {
     if (typeof entry === 'string') return '';
-    const dateValue = entry.created_at || entry.timestamp || entry.date;
+    const dateValue = entry.date || entry.created_at || entry.timestamp;
     if (!dateValue) return '';
     const date = new Date(dateValue);
     return Number.isNaN(date.getTime()) ? '' : date.toLocaleString('en-IN');
@@ -1512,11 +1709,18 @@ function App() {
   const getKhataEntrySign = (entry) =>
     entry.kind === 'cash_payment' ||
     entry.type === 'payment' ||
-    entry.type === 'subtract'
+    entry.type === 'subtract' ||
+    /payment/i.test(entry.label || entry.description || '')
       ? '−'
       : '+';
 
   const sendKhataWhatsAppReminder = (customer) => {
+    const phone = normalizeKhataPhone(customer.phone);
+    if (!phone || phone.length !== 10 || !customer.phone_verified) {
+      alert('Add and verify this customer’s 10-digit mobile number before sending a reminder.');
+      return;
+    }
+
     const recentEntries = getKhataEntries(customer).slice(-5).reverse();
     const messageLines = [
       `Namaste ${customer.name},`,
@@ -1545,15 +1749,10 @@ function App() {
     }
     messageLines.push('', 'આભાર! / Thank you for shopping with us.');
 
-    const phoneDigits = String(customer.phone || '').replace(/\D/g, '');
-    const recipient =
-      phoneDigits.length === 10
-        ? `91${phoneDigits}`
-        : phoneDigits.length >= 11 && phoneDigits.length <= 15
-        ? phoneDigits
-        : '';
-    const baseUrl = recipient ? `https://wa.me/${recipient}` : 'https://wa.me/';
-    window.open(`${baseUrl}?text=${encodeURIComponent(messageLines.join('\n'))}`, '_blank');
+    window.open(
+      `https://wa.me/91${phone}?text=${encodeURIComponent(messageLines.join('\n'))}`,
+      '_blank'
+    );
   };
 
   const handlePrintKhataReceipt = (customer) => {
@@ -1574,7 +1773,7 @@ function App() {
               const amountText = Number.isFinite(amount)
                 ? `${getKhataEntrySign(entry)}${formatKhataAmount(amount)}`
                 : '—';
-              const balance = Number(entry?.balance_after);
+              const balance = Number(entry?.balanceAfter ?? entry?.balance_after);
               const balanceText = Number.isFinite(balance)
                 ? formatKhataAmount(balance)
                 : '—';
@@ -3078,21 +3277,78 @@ function App() {
 
               <div className="mt-4 bg-white p-4 rounded-xl border border-amber-100">
                 <h4 className="text-xs font-bold text-slate-700 uppercase">➕ Add New Customer</h4>
-                <form onSubmit={handleAddCustomer} className="mt-2 grid grid-cols-1 md:grid-cols-3 gap-3">
+                <form onSubmit={handleAddCustomer} className="mt-2 grid grid-cols-1 md:grid-cols-2 gap-3">
                   <input
                     type="text"
                     placeholder="Customer name..."
+                    required
                     value={newCustomerName}
                     onChange={(e) => setNewCustomerName(e.target.value)}
                     className="px-3 py-2 border rounded-lg outline-none"
                   />
-                  <input
-                    type="text"
-                    placeholder="WhatsApp Phone (optional)"
-                    value={newCustomerPhone}
-                    onChange={(e) => setNewCustomerPhone(e.target.value)}
-                    className="px-3 py-2 border rounded-lg outline-none"
-                  />
+                  <div className="grid gap-2">
+                    <div className="flex flex-col gap-2 sm:flex-row">
+                      <input
+                        type="tel"
+                        inputMode="numeric"
+                        maxLength={10}
+                        placeholder="10-digit mobile (optional)"
+                        value={newCustomerPhone}
+                        onChange={(e) =>
+                          handleKhataPhoneChange('new-customer', e.target.value, setNewCustomerPhone)
+                        }
+                        className="min-w-0 flex-1 px-3 py-2 border rounded-lg outline-none"
+                      />
+                      {newCustomerPhoneVerified && (
+                        <span className="self-center text-xs font-bold text-emerald-700">
+                          ✓ Verified
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleSendKhataOtp('new-customer', newCustomerPhone)}
+                        className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-700 hover:bg-emerald-100"
+                      >
+                        📲 Send OTP via WhatsApp
+                      </button>
+                      {khataOtpSessions['new-customer'] && (
+                        <>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            autoComplete="one-time-code"
+                            maxLength={4}
+                            aria-label="Enter Customer OTP"
+                            placeholder="Enter Customer OTP"
+                            value={khataOtpInputs['new-customer'] || ''}
+                            onChange={(event) =>
+                              setKhataOtpInputs((previous) => ({
+                                ...previous,
+                                'new-customer': event.target.value.replace(/\D/g, '').slice(0, 4)
+                              }))
+                            }
+                            className="w-40 rounded-lg border px-3 py-2 text-sm outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleVerifyKhataOtp('new-customer', newCustomerPhone)
+                            }
+                            className="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-500"
+                          >
+                            ✓ Verify
+                          </button>
+                        </>
+                      )}
+                    </div>
+                    {khataOtpSessions['new-customer'] && (
+                      <p className="text-xs text-slate-500">
+                        Ask the customer to read the code from WhatsApp. The OTP expires in 5 minutes.
+                      </p>
+                    )}
+                  </div>
                   <button
                     type="submit"
                     className="px-4 py-2 bg-amber-600 text-white rounded-lg font-bold hover:bg-amber-500"
@@ -3142,41 +3398,112 @@ function App() {
               </div>
 
               <div className="mt-4 grid gap-2">
-                {khataCustomers.map((cust) => (
-                  <div
-                    key={cust.id}
-                    className="bg-white p-3.5 rounded-xl border border-slate-200 flex flex-wrap justify-between items-center gap-3"
-                  >
-                    <div>
-                      <p className="font-bold text-slate-800">{cust.name}</p>
-                      <p className="text-xs text-slate-400">
-                        📞 {cust.phone || 'No phone saved'}
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap items-center justify-end gap-2">
-                      <div className="text-right">
-                        <p className="text-lg font-extrabold text-amber-700">₹{cust.balance}</p>
-                        <p className="text-[11px] text-slate-400">Outstanding</p>
+                {khataCustomers.map((cust) => {
+                  const otpKey = `customer-${cust.id}`;
+                  const phoneDraft = customerPhoneDrafts[otpKey] ?? String(cust.phone || '');
+                  return (
+                    <div
+                      key={cust.id}
+                      className="bg-white p-3.5 rounded-xl border border-slate-200 flex flex-wrap justify-between items-center gap-3"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <p className="font-bold text-slate-800">{cust.name}</p>
+                        <p className="text-xs text-slate-400">
+                          📞 {cust.phone || 'No phone saved'}{' '}
+                          {cust.phone_verified && (
+                            <span className="font-bold text-emerald-700">✓ Verified</span>
+                          )}
+                        </p>
+                        {!cust.phone_verified && (
+                          <div className="mt-2 grid gap-2">
+                            <div className="flex flex-col gap-2 sm:flex-row">
+                              <input
+                                type="tel"
+                                inputMode="numeric"
+                                maxLength={10}
+                                aria-label={`10-digit mobile for ${cust.name}`}
+                                placeholder="10-digit mobile"
+                                value={phoneDraft}
+                                onChange={(event) =>
+                                  handleKhataPhoneChange(otpKey, event.target.value, (phone) =>
+                                    setCustomerPhoneDrafts((previous) => ({
+                                      ...previous,
+                                      [otpKey]: phone
+                                    }))
+                                  )
+                                }
+                                className="w-full max-w-xs rounded-lg border px-3 py-2 text-sm outline-none"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => handleSendKhataOtp(otpKey, phoneDraft)}
+                                className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-700 hover:bg-emerald-100"
+                              >
+                                📲 Send OTP via WhatsApp
+                              </button>
+                            </div>
+                            {khataOtpSessions[otpKey] && (
+                              <>
+                                <div className="flex flex-wrap gap-2">
+                                  <input
+                                    type="text"
+                                    inputMode="numeric"
+                                    autoComplete="one-time-code"
+                                    maxLength={4}
+                                    aria-label="Enter Customer OTP"
+                                    placeholder="Enter Customer OTP"
+                                    value={khataOtpInputs[otpKey] || ''}
+                                    onChange={(event) =>
+                                      setKhataOtpInputs((previous) => ({
+                                        ...previous,
+                                        [otpKey]: event.target.value.replace(/\D/g, '').slice(0, 4)
+                                      }))
+                                    }
+                                    className="w-40 rounded-lg border px-3 py-2 text-sm outline-none"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleVerifyKhataOtp(otpKey, phoneDraft, cust)
+                                    }
+                                    className="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-500"
+                                  >
+                                    ✓ Verify
+                                  </button>
+                                </div>
+                                <p className="text-xs text-slate-500">
+                                  Ask the customer to read the code from WhatsApp. The OTP expires in 5 minutes.
+                                </p>
+                              </>
+                            )}
+                          </div>
+                        )}
                       </div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => sendKhataWhatsAppReminder(cust)}
-                          className="px-3 py-1.5 bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 rounded-lg text-xs font-bold"
-                        >
-                          📲 WhatsApp Reminder / Receipt
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handlePrintKhataReceipt(cust)}
-                          className="px-3 py-1.5 bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 rounded-lg text-xs font-bold"
-                        >
-                          🧾 Receipt
-                        </button>
+                      <div className="flex flex-wrap items-center justify-end gap-2">
+                        <div className="text-right">
+                          <p className="text-lg font-extrabold text-amber-700">₹{cust.balance}</p>
+                          <p className="text-[11px] text-slate-400">Outstanding</p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => sendKhataWhatsAppReminder(cust)}
+                            className="px-3 py-1.5 bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 rounded-lg text-xs font-bold"
+                          >
+                            📲 WhatsApp Reminder / Receipt
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handlePrintKhataReceipt(cust)}
+                            className="px-3 py-1.5 bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 rounded-lg text-xs font-bold"
+                          >
+                            🧾 Receipt
+                          </button>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           </div>
