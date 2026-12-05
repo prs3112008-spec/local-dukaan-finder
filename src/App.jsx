@@ -15,6 +15,7 @@ import {
   BASE_STORES
 } from './data/stores';
 import { supabase } from './lib/supabase';
+import { detectDevicePlatform } from './utils/devicePlatform';
 
 const FALLBACK_STORE_ID = 3; // Rudra Daily Essentials
 
@@ -31,6 +32,9 @@ function App() {
   const [authPassword, setAuthPassword] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [resetEmailSent, setResetEmailSent] = useState(false);
+  const [deviceInfo, setDeviceInfo] = useState(() => detectDevicePlatform());
 
   // New Store Onboarding States
   const [newStoreName, setNewStoreName] = useState('');
@@ -86,6 +90,27 @@ function App() {
   const speechSupported =
     typeof window !== 'undefined' &&
     !!(window.SpeechRecognition || window.webkitSpeechRecognition);
+
+  const isApple = deviceInfo.os === 'ios' || deviceInfo.os === 'mac';
+  const isAndroid = deviceInfo.os === 'android';
+
+  const platformSurfaceClass = isApple
+    ? 'bg-white/85 backdrop-blur-xl border border-slate-200/80 rounded-3xl shadow-sm'
+    : isAndroid
+    ? 'bg-white border border-indigo-100 rounded-[28px] shadow-md'
+    : 'bg-white border border-slate-200 rounded-2xl shadow-sm';
+
+  const platformButtonClass = isApple
+    ? 'rounded-2xl active:scale-[0.98] transition-all'
+    : isAndroid
+    ? 'rounded-full active:scale-95 transition-all shadow-sm'
+    : 'rounded-xl transition-all';
+
+  useEffect(() => {
+    const handleResize = () => setDeviceInfo(detectDevicePlatform());
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
 
   // Listen to Supabase Auth Session
   useEffect(() => {
@@ -242,6 +267,36 @@ function App() {
       setAuthPassword('');
     } catch (err) {
       setAuthError(err.message || 'Authentication failed.');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleForgotPassword = async () => {
+    setAuthError('');
+    setResetEmailSent(false);
+    const email = authEmail.trim();
+    if (!email) {
+      setAuthError('Enter your shopkeeper email address above first, then tap Forgot Password.');
+      return;
+    }
+    if (!supabase) {
+      setAuthError('Supabase connection is offline.');
+      return;
+    }
+
+    setAuthLoading(true);
+    try {
+      const { error } = await supabase.auth.resetPasswordForEmail(email, {
+        redirectTo: window.location.origin
+      });
+      if (error) {
+        setAuthError(error.message);
+      } else {
+        setResetEmailSent(true);
+      }
+    } catch (err) {
+      setAuthError(err.message || 'Could not send password reset email.');
     } finally {
       setAuthLoading(false);
     }
@@ -712,7 +767,11 @@ function App() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 font-sans text-slate-800">
+    <div
+      className={`min-h-screen bg-slate-50 font-sans text-slate-800 ${
+        deviceInfo.isMobile ? 'pb-24 md:pb-8' : ''
+      }`}
+    >
       <header className="bg-gradient-to-r from-indigo-600 via-purple-600 to-indigo-700 text-white py-10 px-4 text-center shadow-lg">
         <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/15 text-xs font-semibold mb-3">
           <span className={`w-2 h-2 rounded-full ${dbConnected && realtimeLive ? 'bg-emerald-400' : 'bg-amber-300'}`} />
@@ -723,6 +782,9 @@ function App() {
               ? 'Live Supabase Realtime WebSockets Active'
               : 'Live Supabase PostgreSQL Sync Active'
             : 'Local Offline Mode'}
+        </div>
+        <div className="inline-flex items-center px-2.5 py-1 ml-2 rounded-full bg-white/10 text-[11px] font-medium text-indigo-100">
+          {deviceInfo.label}
         </div>
 
         <h1 className="text-4xl font-extrabold tracking-tight drop-shadow-md">
@@ -735,7 +797,7 @@ function App() {
         <div className="mt-7 flex flex-wrap justify-center gap-3">
           <button
             onClick={() => setView('customer')}
-            className={`px-6 py-3 rounded-xl font-bold transition-all shadow-md ${
+            className={`px-6 py-3 font-bold shadow-md ${platformButtonClass} ${
               view === 'customer'
                 ? 'bg-white text-indigo-700 ring-4 ring-indigo-300'
                 : 'bg-indigo-500 hover:bg-indigo-400 text-white'
@@ -745,7 +807,7 @@ function App() {
           </button>
           <button
             onClick={() => setView('shopkeeper')}
-            className={`px-6 py-3 rounded-xl font-bold transition-all shadow-md ${
+            className={`px-6 py-3 font-bold shadow-md ${platformButtonClass} ${
               view === 'shopkeeper'
                 ? 'bg-white text-emerald-700 ring-4 ring-emerald-300'
                 : 'bg-emerald-600 hover:bg-emerald-500 text-white'
@@ -756,7 +818,7 @@ function App() {
           {view !== 'home' && (
             <button
               onClick={() => setView('home')}
-              className="px-5 py-3 rounded-xl font-bold bg-slate-900 hover:bg-slate-800 text-white transition-all shadow-md"
+              className={`px-5 py-3 font-bold bg-slate-900 hover:bg-slate-800 text-white shadow-md ${platformButtonClass}`}
             >
               🏠 Home
             </button>
@@ -767,7 +829,7 @@ function App() {
       <main className="max-w-5xl mx-auto p-6 mt-4">
         {view === 'home' && (
           <div className="space-y-8 mt-4">
-            <div className="bg-white rounded-2xl p-8 border border-slate-200 shadow-lg text-center">
+            <div className={`${platformSurfaceClass} p-8 shadow-lg text-center`}>
               <h2 className="text-2xl font-extrabold text-slate-900">
                 Stop walking shop-to-shop for daily essentials
               </h2>
@@ -786,7 +848,7 @@ function App() {
                 />
                 <button
                   onClick={() => setView('customer')}
-                  className="px-6 py-3.5 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-xl shadow"
+                  className={`px-6 py-3.5 bg-indigo-600 hover:bg-indigo-500 text-white font-bold shadow ${platformButtonClass}`}
                 >
                   Search Stock
                 </button>
@@ -821,7 +883,7 @@ function App() {
 
         {view === 'customer' && (
           <div className="space-y-6">
-            <div className="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm">
+            <div className={`${platformSurfaceClass} p-6`}>
               <div className="md:flex justify-between items-center border-b pb-4">
                 <div>
                   <h3 className="text-2xl font-bold text-indigo-700">🔎 Smart Inventory Search</h3>
@@ -1109,7 +1171,7 @@ function App() {
         )}
 
         {view === 'shopkeeper' && !session && (
-          <div className="max-w-md mx-auto bg-white rounded-2xl p-8 border border-slate-200 shadow-lg mt-4">
+          <div className={`max-w-md mx-auto ${platformSurfaceClass} p-8 shadow-lg mt-4`}>
             <div className="text-center mb-6">
               <div className="text-3xl mb-2">🔐</div>
               <h3 className="text-2xl font-extrabold text-slate-900">
@@ -1138,30 +1200,98 @@ function App() {
                   required
                   placeholder="shopkeeper@example.com"
                   value={authEmail}
-                  onChange={(e) => setAuthEmail(e.target.value)}
+                  onChange={(e) => {
+                    setAuthEmail(e.target.value);
+                    setResetEmailSent(false);
+                  }}
                   className="w-full p-3 border border-slate-300 rounded-xl focus:border-indigo-500 outline-none"
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                  Password
-                </label>
-                <input
-                  type="password"
-                  required
-                  minLength={6}
-                  placeholder="••••••••"
-                  value={authPassword}
-                  onChange={(e) => setAuthPassword(e.target.value)}
-                  className="w-full p-3 border border-slate-300 rounded-xl focus:border-indigo-500 outline-none"
-                />
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-bold uppercase tracking-wide text-slate-600">
+                    Password
+                  </label>
+                  {authMode === 'login' && (
+                    <button
+                      type="button"
+                      onClick={handleForgotPassword}
+                      disabled={authLoading}
+                      className="text-xs font-bold text-indigo-600 hover:text-indigo-800 hover:underline"
+                    >
+                      Forgot Password?
+                    </button>
+                  )}
+                </div>
+
+                <div className="relative">
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    placeholder="Enter your password"
+                    value={authPassword}
+                    onChange={(e) => setAuthPassword(e.target.value)}
+                    className="w-full p-3 pr-11 border border-slate-300 rounded-xl focus:border-indigo-500 outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    className="absolute inset-y-0 right-0 px-3 flex items-center text-slate-500 hover:text-slate-800"
+                  >
+                    {showPassword ? (
+                      <svg
+                        xmlns="http://www.w3.org/2000/svg"
+                        className="w-5 h-5"
+                        fill="none"
+                        viewBox="0 0 24 24"
+                        stroke="currentColor"
+                        strokeWidth={2}
+                      >
+                        <path
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          d="M13.875 18.825A10.05 10.05 0 0112 19c-4.478 0-8.268-2.943-9.543-7a9.97 9.97 0 011.563-3.029m5.858.908a3 3 0 114.243 4.243M9.878 9.878l4.242 4.242M9.88 9.88l-3.29-3.29m7.532 7.532l3.29 3.29M3 3l18 18"
+                        />
+                      </svg>
+                    ) : (
+                      <svg
+                        xmlns="http://www.w3.org/2000/svg"
+                        className="w-5 h-5"
+                        fill="none"
+                        viewBox="0 0 24 24"
+                        stroke="currentColor"
+                        strokeWidth={2}
+                      >
+                        <path
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"
+                        />
+                        <path
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"
+                        />
+                      </svg>
+                    )}
+                  </button>
+                </div>
+
+                {resetEmailSent && (
+                  <p className="mt-2 text-xs font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg p-2.5">
+                    ✓ Password reset link sent to <strong>{authEmail}</strong>. Check your inbox
+                    (and spam folder).
+                  </p>
+                )}
               </div>
 
               <button
                 type="submit"
                 disabled={authLoading}
-                className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold shadow-md transition-all disabled:opacity-60"
+                className={`w-full py-3 bg-emerald-600 hover:bg-emerald-500 text-white font-bold shadow-md disabled:opacity-60 ${platformButtonClass}`}
               >
                 {authLoading
                   ? 'Please wait...'
@@ -1177,6 +1307,7 @@ function App() {
                 onClick={() => {
                   setAuthMode((prev) => (prev === 'login' ? 'signup' : 'login'));
                   setAuthError('');
+                  setResetEmailSent(false);
                 }}
                 className="text-xs font-bold text-indigo-600 hover:underline"
               >
@@ -1270,7 +1401,7 @@ function App() {
               <button
                 type="submit"
                 disabled={creatingStore}
-                className="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold shadow-md"
+                className={`w-full py-3 bg-indigo-600 hover:bg-indigo-500 text-white font-bold shadow-md ${platformButtonClass}`}
               >
                 {creatingStore ? 'Creating Store...' : 'Launch My Shopkeeper Dashboard'}
               </button>
@@ -1317,7 +1448,7 @@ function App() {
               </div>
             </div>
 
-            <div className="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm">
+            <div className={`${platformSurfaceClass} p-6`}>
               <div className="flex justify-between items-center">
                 <div>
                   <h3 className="text-xl font-bold text-slate-900">
@@ -1363,7 +1494,7 @@ function App() {
                     <button
                       type="submit"
                       disabled={uploadingItem}
-                      className="flex-1 px-4 py-2 rounded-xl bg-indigo-600 text-white font-bold hover:bg-indigo-500 disabled:opacity-60"
+                      className={`flex-1 px-4 py-2 bg-indigo-600 text-white font-bold hover:bg-indigo-500 disabled:opacity-60 ${platformButtonClass}`}
                     >
                       {uploadingItem ? 'Saving...' : '+ Add'}
                     </button>
@@ -1573,6 +1704,50 @@ function App() {
           </div>
         )}
       </main>
+
+      {deviceInfo.isMobile && (
+        <nav
+          aria-label="Mobile navigation"
+          className={`fixed bottom-0 inset-x-0 z-40 flex justify-around border-t px-3 pt-2 shadow-lg ${
+            isApple
+              ? 'bg-white/85 backdrop-blur-xl border-slate-200/80'
+              : 'bg-white border-slate-200'
+          }`}
+          style={{ paddingBottom: 'calc(env(safe-area-inset-bottom) + 0.75rem)' }}
+        >
+          {[
+            { id: 'customer', label: 'Find Items', icon: '🔍' },
+            { id: 'shopkeeper', label: 'My Dukaan', icon: '🏪' },
+            { id: 'home', label: 'Home', icon: '⌂' }
+          ].map((item) => {
+            const active = view === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setView(item.id)}
+                aria-current={active ? 'page' : undefined}
+                className={`flex min-w-0 flex-1 flex-col items-center justify-center gap-1 py-1 text-[11px] font-semibold ${
+                  active ? 'text-indigo-700' : 'text-slate-500'
+                }`}
+              >
+                <span
+                  className={`min-w-[4.5rem] rounded-full px-4 py-1 ${
+                    isAndroid && active
+                      ? 'bg-indigo-100'
+                      : isApple && active
+                      ? 'bg-white/60'
+                      : ''
+                  }`}
+                >
+                  {item.icon}
+                </span>
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+      )}
     </div>
   );
 }
