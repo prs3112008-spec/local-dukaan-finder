@@ -138,6 +138,7 @@ function App() {
   // Fetch Live Public Data + Authenticated Owner Khata from Supabase
   const fetchSupabaseData = useCallback(async () => {
     if (!supabase) return;
+    setDbLoading(true);
     try {
       const [
         { data: storesData, error: sErr },
@@ -194,6 +195,27 @@ function App() {
   useEffect(() => {
     void Promise.resolve().then(fetchSupabaseData);
   }, [fetchSupabaseData]);
+
+  useEffect(() => {
+    const handleReconnect = () => {
+      if (!dbConnected) {
+        void fetchSupabaseData();
+      }
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        handleReconnect();
+      }
+    };
+
+    window.addEventListener('online', handleReconnect);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      window.removeEventListener('online', handleReconnect);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [dbConnected, fetchSupabaseData]);
 
   // Live WebSocket Sync via Supabase Realtime
   useEffect(() => {
@@ -773,16 +795,29 @@ function App() {
       }`}
     >
       <header className="bg-gradient-to-r from-indigo-600 via-purple-600 to-indigo-700 text-white py-10 px-4 text-center shadow-lg">
-        <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/15 text-xs font-semibold mb-3">
-          <span className={`w-2 h-2 rounded-full ${dbConnected && realtimeLive ? 'bg-emerald-400' : 'bg-amber-300'}`} />
+        <button
+          type="button"
+          onClick={() => void fetchSupabaseData()}
+          title="Tap to reconnect to live Supabase database"
+          className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold bg-white/15 hover:bg-white/25 text-white transition"
+        >
+          <span
+            className={`w-2 h-2 rounded-full ${
+              dbLoading
+                ? 'bg-amber-300 animate-pulse'
+                : dbConnected
+                ? 'bg-emerald-400'
+                : 'bg-rose-400'
+            }`}
+          />
           {dbLoading
             ? 'Connecting to Cloud Database...'
             : dbConnected
             ? realtimeLive
               ? 'Live Supabase Realtime WebSockets Active'
               : 'Live Supabase PostgreSQL Sync Active'
-            : 'Local Offline Mode'}
-        </div>
+            : 'Local Offline Mode (Tap to Retry)'}
+        </button>
         <div className="inline-flex items-center px-2.5 py-1 ml-2 rounded-full bg-white/10 text-[11px] font-medium text-indigo-100">
           {deviceInfo.label}
         </div>
