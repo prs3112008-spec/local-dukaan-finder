@@ -24,11 +24,123 @@ export function similarity(a, b) {
   return 1 - levenshtein(A, B) / maxLen;
 }
 
+export function normalizeHinglishPhonetics(text = '') {
+  return String(text)
+    .toLowerCase()
+    .trim()
+    .replace(/ph/g, 'f')
+    .replace(/v/g, 'w')
+    .replace(/ee/g, 'i')
+    .replace(/oo/g, 'u')
+    .replace(/aa/g, 'a')
+    .replace(/sh/g, 's')
+    .replace(/z/g, 'j')
+    .replace(/q/g, 'k')
+    .replace(/s\b/g, '')
+    .replace(/[^a-z0-9\s\p{Script=Devanagari}\p{Script=Gujarati}]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const AUTO_KIRANA_SYNONYMS = {
+  wafer: [
+    'wafers',
+    'vefer',
+    'vefar',
+    'wefer',
+    'wafter',
+    'chips',
+    'potato chips',
+    'वेफर',
+    'वेफर्स',
+    'चिप्स',
+    'વેફર',
+    'વેફર્સ',
+    'ચિપ્સ',
+    'બટાકા વેફર'
+  ],
+  milk: ['dudh', 'doodh', 'amul milk', 'amul gold', 'amul taaza', 'दूध', 'દૂધ'],
+  sugar: ['shakkar', 'chini', 'khand', 'sakkar', 'शक्कर', 'चीनी', 'ખાંડ', 'સાકર'],
+  rice: ['chawal', 'chokha', 'basmati', 'kolam', 'चावल', 'ચોખા'],
+  wheat: ['atta', 'aata', 'gehu', 'ghau', 'lot', 'आटा', 'गेहूं', 'ઘઉં', 'લોટ'],
+  oil: [
+    'tel',
+    'cooking oil',
+    'sunflower oil',
+    'groundnut oil',
+    'singtel',
+    'तेल',
+    'તેલ',
+    'સીંગતેલ'
+  ],
+  salt: ['namak', 'mithu', 'meethu', 'नमक', 'મીઠું'],
+  tea: ['chai', 'cha', 'tea powder', 'chay', 'चाय', 'ચા'],
+  paneer: ['panir', 'cottage cheese', 'पनीर', 'પનીર'],
+  curd: ['dahi', 'dhee', 'masti dahi', 'दही', 'દહીં'],
+  buttermilk: ['chaas', 'chhas', 'chach', 'छाछ', 'છાશ'],
+  butter: ['makhan', 'makkhan', 'amul butter', 'मक्खन', 'માખણ'],
+  lentil: ['dal', 'daal', 'tuvar dal', 'toor dal', 'moong dal', 'दाल', 'દાળ'],
+  turmeric: ['haldi', 'hardar', 'हल्दी', 'હળદર'],
+  chilli: ['mirchi', 'lal mirch', 'marchu', 'मिर्च', 'મરચું'],
+  coriander: ['dhaniya', 'dhana', 'kothmir', 'धनिया', 'ધાણા'],
+  cumin: ['jeera', 'jira', 'jiru', 'जीरा', 'જીરું'],
+  soap: ['sabun', 'sabu', 'साबुन', 'સાબુ'],
+  biscuit: ['biscuits', 'biskut', 'parle g', 'marie', 'बिस्किट', 'બિસ્કિટ'],
+  bread: ['pav', 'pau', 'brown bread', 'ब्रेड', 'બ્રેડ', 'પાંવ'],
+  egg: ['eggs', 'anda', 'ande', 'inda', 'अंडा', 'ઈંડા'],
+  noodles: ['maggi', 'maggie', 'yippee', 'मैगी', 'મેગી'],
+  gram: ['besan', 'chana dal', 'बेसन', 'બેસન'],
+  jaggery: ['gud', 'gol', 'गुड़', 'ગોળ']
+};
+
+export function generateAutoAliases(itemName = '') {
+  const clean = String(itemName).toLowerCase().trim();
+  if (!clean) return [];
+
+  const tokens = clean.split(/\s+/);
+  const aliasSet = new Set([clean]);
+  const phoneticBase = normalizeHinglishPhonetics(clean);
+  if (phoneticBase) aliasSet.add(phoneticBase);
+  aliasSet.add(clean.replace(/w/g, 'v'));
+  aliasSet.add(clean.replace(/v/g, 'w'));
+
+  for (const [rootKey, synonyms] of Object.entries(AUTO_KIRANA_SYNONYMS)) {
+    const rootPhonetic = normalizeHinglishPhonetics(rootKey);
+    const matchesDictionary =
+      tokens.some((token) => normalizeHinglishPhonetics(token) === rootPhonetic) ||
+      synonyms.some((synonym) => clean.includes(synonym.toLowerCase()));
+
+    if (matchesDictionary) {
+      aliasSet.add(rootKey);
+      synonyms.forEach((synonym) => aliasSet.add(synonym));
+    }
+  }
+
+  return Array.from(aliasSet);
+}
+
 export function matchTokenWithItem(tok, itemName) {
-  const t = tok.toLowerCase();
-  const it = itemName.toLowerCase();
-  if (it.includes(t)) return true;
-  return similarity(it, t) >= FUZZY_THRESHOLD;
+  const token = String(tok || '').toLowerCase().trim();
+  const item = String(itemName || '').toLowerCase().trim();
+  if (!token || !item) return false;
+  if (item.includes(token)) return true;
+
+  const normalizedToken = normalizeHinglishPhonetics(token);
+  if (!normalizedToken) return false;
+
+  const itemCandidates = new Set([
+    item,
+    ...item.split(/[\s,]+/).filter(Boolean),
+    ...generateAutoAliases(item)
+  ]);
+
+  return Array.from(itemCandidates).some((candidate) => {
+    const normalizedCandidate = normalizeHinglishPhonetics(candidate);
+    return (
+      normalizedCandidate.includes(normalizedToken) ||
+      similarity(normalizedCandidate, normalizedToken) >= FUZZY_THRESHOLD
+    );
+  });
 }
 
 // Haversine formula to compute distance in km between two GPS coordinates
@@ -81,7 +193,12 @@ export function matchWithMasterCatalog(rawToken, itemName, masterProducts = []) 
     return aliases.some(
       (alias) =>
         alias === tok ||
-        (tok.length >= 3 && (alias.includes(tok) || similarity(tok, alias) >= 0.72))
+        (tok.length >= 3 &&
+          (matchTokenWithItem(tok, alias) ||
+            similarity(
+              normalizeHinglishPhonetics(tok),
+              normalizeHinglishPhonetics(alias)
+            ) >= 0.72))
     );
   }
 
@@ -96,6 +213,8 @@ export function getLiveVisualSuggestions(query, masterProducts = [], allStores =
   const tokens = q.split(/[,\s]+/).filter(Boolean);
   const lastToken = tokens[tokens.length - 1] || q;
   if (lastToken.length < 2) return [];
+  const normalizedToken = normalizeHinglishPhonetics(lastToken);
+  if (!normalizedToken) return [];
 
   const results = [];
 
@@ -106,19 +225,26 @@ export function getLiveVisualSuggestions(query, masterProducts = [], allStores =
       .split(',')
       .map((alias) => alias.toLowerCase().trim())
       .filter(Boolean);
+    const candidates = [lowerName, ...aliases, ...generateAutoAliases(canonical)];
+    let score = 0;
 
-    let score;
-    if (lowerName === lastToken) score = 1.0;
-    else if (lowerName.startsWith(lastToken)) score = 0.94;
-    else if (lowerName.includes(lastToken)) score = 0.86;
-    else {
-      score = similarity(lastToken, lowerName);
-      for (const alias of aliases) {
-        if (alias === lastToken || alias.startsWith(lastToken)) {
-          score = Math.max(score, 0.92);
-        } else {
-          score = Math.max(score, similarity(lastToken, alias));
-        }
+    for (const candidate of candidates) {
+      const lowerCandidate = candidate.toLowerCase();
+      const normalizedCandidate = normalizeHinglishPhonetics(candidate);
+      if (lowerCandidate === lastToken || normalizedCandidate === normalizedToken) {
+        score = 1.0;
+      } else if (
+        lowerCandidate.startsWith(lastToken) ||
+        normalizedCandidate.startsWith(normalizedToken)
+      ) {
+        score = Math.max(score, 0.94);
+      } else if (
+        lowerCandidate.includes(lastToken) ||
+        normalizedCandidate.includes(normalizedToken)
+      ) {
+        score = Math.max(score, 0.86);
+      } else {
+        score = Math.max(score, similarity(normalizedToken, normalizedCandidate));
       }
     }
 

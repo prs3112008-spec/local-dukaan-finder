@@ -3,6 +3,7 @@ import Tesseract from 'tesseract.js';
 import {
   FUZZY_THRESHOLD,
   similarity,
+  generateAutoAliases,
   matchWithMasterCatalog,
   getLiveVisualSuggestions,
   getFallbackProductSvg,
@@ -18,6 +19,21 @@ import { supabase } from './lib/supabase';
 import { detectDevicePlatform } from './utils/devicePlatform';
 
 const FALLBACK_STORE_ID = 3; // Rudra Daily Essentials
+
+function readDraftItem() {
+  try {
+    const storedDraft = localStorage.getItem('dukaan_draft_item');
+    const draft = storedDraft ? JSON.parse(storedDraft) : {};
+    return {
+      newItemName: typeof draft.newItemName === 'string' ? draft.newItemName : '',
+      newItemPrice: typeof draft.newItemPrice === 'string' ? draft.newItemPrice : '',
+      newItemUnit: typeof draft.newItemUnit === 'string' ? draft.newItemUnit : '1kg'
+    };
+  } catch (error) {
+    console.error('Could not restore add-item draft:', error);
+    return { newItemName: '', newItemPrice: '', newItemUnit: '1kg' };
+  }
+}
 
 function App() {
   const hasPasswordRecoveryParams =
@@ -80,10 +96,10 @@ function App() {
     const saved = localStorage.getItem('ldf_shop_items');
     return saved ? JSON.parse(saved) : INITIAL_SHOPKEEPER_ITEMS;
   });
-  const [newItemInput, setNewItemInput] = useState('');
-  const [newItemPrice, setNewItemPrice] = useState('');
-  const [newItemUnit, setNewItemUnit] = useState('1kg');
-  const [newItemAliases, setNewItemAliases] = useState('');
+  const [draftItem] = useState(readDraftItem);
+  const [newItemInput, setNewItemInput] = useState(draftItem.newItemName);
+  const [newItemPrice, setNewItemPrice] = useState(draftItem.newItemPrice);
+  const [newItemUnit, setNewItemUnit] = useState(draftItem.newItemUnit);
   const [newItemPhotoFile, setNewItemPhotoFile] = useState(null);
   const [newItemPhotoPreview, setNewItemPhotoPreview] = useState('');
   const [uploadingItem, setUploadingItem] = useState(false);
@@ -301,6 +317,22 @@ function App() {
   }, [shopkeeperItems]);
 
   useEffect(() => {
+    if (!newItemInput.trim() && !newItemPrice.trim() && newItemUnit === '1kg') {
+      localStorage.removeItem('dukaan_draft_item');
+      return;
+    }
+
+    localStorage.setItem(
+      'dukaan_draft_item',
+      JSON.stringify({
+        newItemName: newItemInput,
+        newItemPrice,
+        newItemUnit
+      })
+    );
+  }, [newItemInput, newItemPrice, newItemUnit]);
+
+  useEffect(() => {
     localStorage.setItem('ldf_khata_customers', JSON.stringify(khataCustomers));
   }, [khataCustomers]);
 
@@ -489,8 +521,7 @@ function App() {
   const areas = ['All', ...Array.from(new Set(allStores.map((s) => s.area)))];
 
   const existingMasterMatch = masterProducts.find(
-    (mp) =>
-      (mp.canonical_name || '').toLowerCase().trim() === newItemInput.toLowerCase().trim()
+    (mp) => matchWithMasterCatalog(newItemInput, mp.canonical_name, masterProducts)
   );
 
   const shopkeeperAutoSuggestions =
@@ -803,7 +834,6 @@ function App() {
     if (newItemPhotoPreview) URL.revokeObjectURL(newItemPhotoPreview);
     setNewItemPhotoFile(null);
     setNewItemPhotoPreview('');
-    setNewItemAliases('');
   };
 
   const handleProductPhotoChange = (e) => {
@@ -823,11 +853,61 @@ function App() {
     setUploadingItem(true);
     const price = parseFloat(newItemPrice) || 50;
     const unit = newItemUnit.trim() || '1 unit';
+    const generatedAliases = generateAutoAliases(cleanName);
     let masterProductId = existingMasterMatch?.id || null;
     let resolvedImageUrl = existingMasterMatch?.image_url || null;
 
     try {
-      if (!existingMasterMatch && dbConnected && supabase && session?.user?.id) {
+      if (existingMasterMatch) {
+        const mergedAliases = (existingMasterMatch.local_aliases || '')
+          .split(',')
+          .map((alias) => alias.trim())
+          .filter(Boolean);
+        const aliasKeys = new Set(mergedAliases.map((alias) => alias.toLowerCase()));
+        for (const alias of generatedAliases) {
+          if (!aliasKeys.has(alias.toLowerCase())) {
+            mergedAliases.push(alias);
+            aliasKeys.add(alias.toLowerCase());
+          }
+        }
+
+        const mergedAliasString = mergedAliases.join(', ');
+        let updatedMaster = {
+          ...existingMasterMatch,
+          local_aliases: mergedAliasString
+        };
+
+        if (
+          mergedAliasString !== (existingMasterMatch.local_aliases || '') &&
+          dbConnected &&
+          supabase
+        ) {
+          const { data, error } = await supabase
+            .from('master_products')
+            .update({ local_aliases: mergedAliasString })
+            .eq('id', existingMasterMatch.id)
+            .select()
+            .single();
+
+          if (error || !data) {
+            alert(
+              `Could not update shared product aliases: ${
+                error?.message || 'No updated product was returned.'
+              }`
+            );
+            return;
+          }
+          updatedMaster = data;
+        }
+
+        setMasterProducts((prev) =>
+          prev.map((product) =>
+            product.id === existingMasterMatch.id ? updatedMaster : product
+          )
+        );
+        masterProductId = updatedMaster.id;
+        resolvedImageUrl = updatedMaster.image_url || null;
+      } else if (!existingMasterMatch && dbConnected && supabase && session?.user?.id) {
         if (newItemPhotoFile) {
           const ext = newItemPhotoFile.name.split('.').pop() || 'jpg';
           const filePath = `${session.user.id}/${Date.now()}.${ext}`;
@@ -851,7 +931,7 @@ function App() {
           .insert([
             {
               canonical_name: cleanName,
-              local_aliases: newItemAliases.trim(),
+              local_aliases: generatedAliases.join(', '),
               default_unit: unit,
               image_url: resolvedImageUrl,
               created_by: session.user.id
@@ -897,7 +977,7 @@ function App() {
 
       setNewItemInput('');
       setNewItemPrice('');
-      setNewItemAliases('');
+      setNewItemUnit('1kg');
       if (newItemPhotoPreview) URL.revokeObjectURL(newItemPhotoPreview);
       setNewItemPhotoFile(null);
       setNewItemPhotoPreview('');
@@ -1993,11 +2073,9 @@ function App() {
                     />
                     <div className="text-xs">
                       <span className="font-bold text-emerald-800">
-                        ✓ Shared Catalog Match ({existingMasterMatch.canonical_name})
+                        ✓ Photo & Hindi/Gujarati/Hinglish names already linked
                       </span>
-                      <p className="text-emerald-700">
-                        Photo & search aliases already linked—no need to re-upload!
-                      </p>
+                      <p className="text-emerald-700">{existingMasterMatch.canonical_name}</p>
                     </div>
                   </div>
                 )}
@@ -2005,7 +2083,10 @@ function App() {
                 {newItemInput.trim().length >= 2 && !existingMasterMatch && (
                   <div className="flex flex-wrap items-center gap-3 bg-indigo-50/70 border border-indigo-200 p-3 rounded-xl">
                     <label className="bg-white border border-indigo-300 hover:border-indigo-500 text-indigo-700 text-xs font-bold px-3 py-2 rounded-lg cursor-pointer shadow-sm">
-                      📷 {newItemPhotoFile ? 'Change Photo' : 'Upload Product Photo (Once for All Stores)'}
+                      📷{' '}
+                      {newItemPhotoFile
+                        ? 'Change Photo'
+                        : 'Add 1 Photo (Auto-generates Hindi, Gujarati & Hinglish search tags)'}
                       <input
                         type="file"
                         accept="image/*"
@@ -2020,13 +2101,6 @@ function App() {
                         className="w-10 h-10 rounded-lg object-cover border bg-white"
                       />
                     )}
-                    <input
-                      type="text"
-                      placeholder="Optional Hindi/Gujarati names (e.g. dahi, દહીં)"
-                      value={newItemAliases}
-                      onChange={(e) => setNewItemAliases(e.target.value)}
-                      className="flex-1 min-w-[200px] text-xs p-2 border rounded-lg bg-white outline-none"
-                    />
                   </div>
                 )}
               </form>
