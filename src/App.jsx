@@ -66,6 +66,31 @@ function readVoiceLanguage() {
     : 'en-IN';
 }
 
+function readKhataEntries() {
+  try {
+    const savedEntries = JSON.parse(localStorage.getItem('dukaan_khata_entries') || '{}');
+    return savedEntries && typeof savedEntries === 'object' && !Array.isArray(savedEntries)
+      ? savedEntries
+      : {};
+  } catch (error) {
+    console.error('Could not restore Khata transaction history:', error);
+    return {};
+  }
+}
+
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (character) => {
+    const entities = {
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&#39;'
+    };
+    return entities[character];
+  });
+}
+
 function App() {
   const hasPasswordRecoveryParams =
     typeof window !== 'undefined' &&
@@ -149,6 +174,10 @@ function App() {
     const saved = localStorage.getItem('ldf_khata_customers');
     return saved ? JSON.parse(saved) : INITIAL_KHATA_CUSTOMERS;
   });
+  const [khataEntries, setKhataEntries] = useState(readKhataEntries);
+  const [storeUpiId, setStoreUpiId] = useState(
+    () => localStorage.getItem('dukaan_store_upi') || ''
+  );
   const [newCustomerName, setNewCustomerName] = useState('');
   const [newCustomerPhone, setNewCustomerPhone] = useState('');
   const [transactionAmount, setTransactionAmount] = useState('');
@@ -414,6 +443,18 @@ function App() {
   useEffect(() => {
     localStorage.setItem('ldf_khata_customers', JSON.stringify(khataCustomers));
   }, [khataCustomers]);
+
+  useEffect(() => {
+    localStorage.setItem('dukaan_khata_entries', JSON.stringify(khataEntries));
+  }, [khataEntries]);
+
+  useEffect(() => {
+    if (storeUpiId.trim()) {
+      localStorage.setItem('dukaan_store_upi', storeUpiId.trim());
+    } else {
+      localStorage.removeItem('dukaan_store_upi');
+    }
+  }, [storeUpiId]);
 
   // Auth Handlers
   const handleAuthSubmit = async (e) => {
@@ -1339,7 +1380,7 @@ function App() {
     const payload = {
       store_id: activeStoreId,
       name: newCustomerName.trim(),
-      phone: newCustomerPhone.trim() || '9876543210',
+      phone: newCustomerPhone.trim(),
       balance: 0
     };
     setNewCustomerName('');
@@ -1369,29 +1410,257 @@ function App() {
     const target = khataCustomers.find((c) => c.id === custId);
     if (!target) return;
 
-    const updated = Math.max(
-      0,
-      type === 'add' ? Number(target.balance) + amt : Number(target.balance) - amt
-    );
-
-    setKhataCustomers((prev) =>
-      prev.map((c) => (c.id === custId ? { ...c, balance: updated } : c))
-    );
-    setTransactionAmount('');
+    const balance = Math.max(0, Number(target.balance) || 0);
+    const recordedAmount = type === 'add' ? amt : Math.min(amt, balance);
+    const updated = Math.max(0, type === 'add' ? balance + amt : balance - amt);
 
     if (dbConnected && supabase) {
-      await supabase
+      const { error } = await supabase
         .from('khata_customers')
         .update({ balance: updated, updated_at: new Date().toISOString() })
-        .eq('id', custId);
+        .eq('id', custId)
+        .select('id')
+        .single();
+      if (error) {
+        alert(`Could not update Khata balance: ${error.message}`);
+        return;
+      }
     }
+
+    const entry = {
+      kind: type === 'add' ? 'udhaar' : 'cash_payment',
+      description: type === 'add' ? 'Udhaar given' : 'Cash payment received',
+      amount: recordedAmount,
+      balance_after: updated,
+      created_at: new Date().toISOString()
+    };
+    const customerKey = `${activeStoreId}:${target.id}`;
+    setKhataCustomers((prev) =>
+      prev.map((customer) =>
+        customer.id === custId ? { ...customer, balance: updated } : customer
+      )
+    );
+    setKhataEntries((prev) => ({
+      ...prev,
+      [customerKey]: [...(prev[customerKey] || []), entry].slice(-50)
+    }));
+    setTransactionAmount('');
   };
 
-  const sendKhataReminder = (cust) => {
-    const cleanPhone = cust.phone.replace(/\D/g, '');
-    const fullPhone = cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone;
-    const msg = `Namaste ${cust.name}, this is a polite reminder from ${activeStoreName} regarding your pending Khata balance of ₹${cust.balance}. Thank you!`;
-    window.open(`https://wa.me/${fullPhone}?text=${encodeURIComponent(msg)}`, '_blank');
+  const getKhataEntries = (customer) => {
+    const customerKey = `${activeStoreId}:${customer.id}`;
+    const storedEntries = khataEntries[customerKey];
+    if (Array.isArray(storedEntries) && storedEntries.length > 0) {
+      return storedEntries.filter(
+        (entry) => typeof entry === 'string' || (entry && typeof entry === 'object')
+      );
+    }
+
+    for (const entries of [
+      customer.khata_entries,
+      customer.recent_entries,
+      customer.transactions,
+      customer.entries
+    ]) {
+      if (Array.isArray(entries)) {
+        return entries.filter(
+          (entry) => typeof entry === 'string' || (entry && typeof entry === 'object')
+        );
+      }
+    }
+    return [];
+  };
+
+  const formatKhataAmount = (value) => {
+    const amount = Number(value);
+    return `₹${(Number.isFinite(amount) ? amount : 0).toLocaleString('en-IN', {
+      maximumFractionDigits: 2
+    })}`;
+  };
+
+  const getKhataEntryLabel = (entry) => {
+    if (typeof entry === 'string') return entry;
+    const items = Array.isArray(entry.items)
+      ? entry.items
+          .filter(Boolean)
+          .map(
+            (item) =>
+              `${item.name || item.item_name || 'Item'} × ${item.qty || 1}`
+          )
+          .join(', ')
+      : '';
+    if (entry.description || entry.item_name || entry.item || items || entry.note) {
+      return entry.description || entry.item_name || entry.item || items || entry.note;
+    }
+    if (entry.kind === 'cash_payment' || entry.type === 'payment' || entry.type === 'subtract') {
+      return 'Cash payment received';
+    }
+    if (entry.kind === 'udhaar' || entry.type === 'credit' || entry.type === 'add') {
+      return 'Udhaar given';
+    }
+    return 'Khata entry';
+  };
+
+  const getKhataEntryDate = (entry) => {
+    if (typeof entry === 'string') return '';
+    const dateValue = entry.created_at || entry.timestamp || entry.date;
+    if (!dateValue) return '';
+    const date = new Date(dateValue);
+    return Number.isNaN(date.getTime()) ? '' : date.toLocaleString('en-IN');
+  };
+
+  const getKhataEntrySign = (entry) =>
+    entry.kind === 'cash_payment' ||
+    entry.type === 'payment' ||
+    entry.type === 'subtract'
+      ? '−'
+      : '+';
+
+  const sendKhataWhatsAppReminder = (customer) => {
+    const recentEntries = getKhataEntries(customer).slice(-5).reverse();
+    const messageLines = [
+      `Namaste ${customer.name},`,
+      `Store: ${activeStoreObj?.name || activeStoreName}`,
+      `Area: ${activeStoreObj?.area || 'Vadodara'}`,
+      `Current udhaar balance: ${formatKhataAmount(customer.balance)}`
+    ];
+
+    if (recentEntries.length > 0) {
+      messageLines.push(
+        '',
+        'Recent khata entries:',
+        ...recentEntries.map((entry) => {
+          const date = getKhataEntryDate(entry);
+          const amount = Number(entry?.amount);
+          const amountText = Number.isFinite(amount)
+            ? ` (${getKhataEntrySign(entry)}${formatKhataAmount(amount)})`
+            : '';
+          return `• ${date ? `${date}: ` : ''}${getKhataEntryLabel(entry)}${amountText}`;
+        })
+      );
+    }
+
+    if (storeUpiId.trim()) {
+      messageLines.push('', `Pay via UPI: ${storeUpiId.trim()}`);
+    }
+    messageLines.push('', 'આભાર! / Thank you for shopping with us.');
+
+    const phoneDigits = String(customer.phone || '').replace(/\D/g, '');
+    const recipient =
+      phoneDigits.length === 10
+        ? `91${phoneDigits}`
+        : phoneDigits.length >= 11 && phoneDigits.length <= 15
+        ? phoneDigits
+        : '';
+    const baseUrl = recipient ? `https://wa.me/${recipient}` : 'https://wa.me/';
+    window.open(`${baseUrl}?text=${encodeURIComponent(messageLines.join('\n'))}`, '_blank');
+  };
+
+  const handlePrintKhataReceipt = (customer) => {
+    const receiptWindow = window.open('', '_blank');
+    if (!receiptWindow) {
+      alert('Allow pop-ups to print or save this Khata receipt.');
+      return;
+    }
+
+    const entries = getKhataEntries(customer).slice(-20).reverse();
+    const historyRows =
+      entries.length > 0
+        ? entries
+            .map((entry) => {
+              const date = getKhataEntryDate(entry) || '—';
+              const label = getKhataEntryLabel(entry);
+              const amount = Number(entry?.amount);
+              const amountText = Number.isFinite(amount)
+                ? `${getKhataEntrySign(entry)}${formatKhataAmount(amount)}`
+                : '—';
+              const balance = Number(entry?.balance_after);
+              const balanceText = Number.isFinite(balance)
+                ? formatKhataAmount(balance)
+                : '—';
+              return `<tr>
+                <td>${escapeHtml(date)}</td>
+                <td>${escapeHtml(label)}</td>
+                <td class="amount">${escapeHtml(amountText)}</td>
+                <td class="amount">${escapeHtml(balanceText)}</td>
+              </tr>`;
+            })
+            .join('')
+        : '<tr><td class="empty" colspan="4">No transaction history recorded</td></tr>';
+
+    const storeName = activeStoreObj?.name || activeStoreName;
+    const storeArea = activeStoreObj?.area || 'Vadodara';
+    const storeAddress = activeStoreObj?.address || '';
+    const storePhone = activeStoreObj?.phone || '';
+    const html = `<!doctype html>
+      <html lang="en">
+        <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>Khata receipt - ${escapeHtml(customer.name)}</title>
+          <style>
+            @page { size: 80mm auto; margin: 4mm; }
+            * { box-sizing: border-box; }
+            body { width: 72mm; margin: 0 auto; color: #172033; font: 12px/1.45 Arial, sans-serif; }
+            .receipt { padding: 8px 0; }
+            header { text-align: center; border-bottom: 1px dashed #64748b; padding-bottom: 10px; }
+            h1 { margin: 0 0 3px; font-size: 18px; }
+            header p, .meta p { margin: 2px 0; }
+            .meta { padding: 10px 0; }
+            h2 { margin: 8px 0 5px; font-size: 13px; text-transform: uppercase; }
+            table { width: 100%; border-collapse: collapse; font-size: 10px; }
+            th, td { padding: 4px 2px; border-bottom: 1px dotted #cbd5e1; text-align: left; vertical-align: top; }
+            th { font-size: 9px; text-transform: uppercase; }
+            .amount { text-align: right; white-space: nowrap; }
+            .empty { color: #64748b; text-align: center; padding: 10px 0; }
+            .balance { display: flex; justify-content: space-between; margin-top: 12px; padding-top: 8px; border-top: 1px dashed #64748b; font-size: 14px; font-weight: bold; }
+            .payment { margin-top: 8px; }
+            footer { margin-top: 14px; text-align: center; font-size: 11px; }
+            .print-button { display: block; width: 100%; margin-top: 12px; padding: 8px; }
+            @media print { .print-button { display: none; } }
+          </style>
+        </head>
+        <body>
+          <main class="receipt">
+            <header>
+              <h1>${escapeHtml(storeName)}</h1>
+              <p>${escapeHtml(storeArea)}</p>
+              ${storeAddress ? `<p>${escapeHtml(storeAddress)}</p>` : ''}
+              ${storePhone ? `<p>Phone: ${escapeHtml(storePhone)}</p>` : ''}
+            </header>
+            <section class="meta">
+              <p><strong>Date:</strong> ${escapeHtml(new Date().toLocaleString('en-IN'))}</p>
+              <p><strong>Customer:</strong> ${escapeHtml(customer.name)}</p>
+            </section>
+            <section>
+              <h2>Transaction history (latest 20)</h2>
+              <table>
+                <thead><tr><th>Date</th><th>Entry</th><th class="amount">Amount</th><th class="amount">Balance</th></tr></thead>
+                <tbody>${historyRows}</tbody>
+              </table>
+            </section>
+            <div class="balance"><span>Total pending balance</span><span>${escapeHtml(
+              formatKhataAmount(customer.balance)
+            )}</span></div>
+            ${
+              storeUpiId.trim()
+                ? `<p class="payment"><strong>Pay via UPI:</strong> ${escapeHtml(storeUpiId.trim())}</p>`
+                : ''
+            }
+            <footer>આભાર! / Thank you for shopping with us.</footer>
+            <button id="print-button" class="print-button" type="button">Print / Save as PDF</button>
+          </main>
+        </body>
+      </html>`;
+
+    receiptWindow.document.open();
+    receiptWindow.document.write(html);
+    receiptWindow.document.close();
+    receiptWindow.focus();
+    receiptWindow.document
+      .getElementById('print-button')
+      ?.addEventListener('click', () => receiptWindow.print());
+    window.setTimeout(() => receiptWindow.print(), 250);
   };
 
   const statusBadge = (status) => {
@@ -2790,6 +3059,23 @@ function App() {
             <div className="bg-gradient-to-br from-amber-50 to-orange-50 rounded-2xl p-6 border-2 border-amber-200 shadow-md">
               <h3 className="text-xl font-bold text-amber-900">📖 Digital Khata Ledger</h3>
 
+              <div className="mt-3 flex flex-col gap-2 rounded-xl border border-amber-100 bg-white p-3 sm:flex-row sm:items-center">
+                <label
+                  htmlFor="store-upi-id"
+                  className="text-xs font-bold text-slate-700 sm:min-w-56"
+                >
+                  Store UPI ID (for Udhaar Payment Links)
+                </label>
+                <input
+                  id="store-upi-id"
+                  type="text"
+                  placeholder="yourstore@upi"
+                  value={storeUpiId}
+                  onChange={(event) => setStoreUpiId(event.target.value)}
+                  className="min-w-0 flex-1 rounded-lg border px-3 py-2 text-sm outline-none focus:border-amber-400"
+                />
+              </div>
+
               <div className="mt-4 bg-white p-4 rounded-xl border border-amber-100">
                 <h4 className="text-xs font-bold text-slate-700 uppercase">➕ Add New Customer</h4>
                 <form onSubmit={handleAddCustomer} className="mt-2 grid grid-cols-1 md:grid-cols-3 gap-3">
@@ -2802,7 +3088,7 @@ function App() {
                   />
                   <input
                     type="text"
-                    placeholder="WhatsApp Phone (10 digits)"
+                    placeholder="WhatsApp Phone (optional)"
                     value={newCustomerPhone}
                     onChange={(e) => setNewCustomerPhone(e.target.value)}
                     className="px-3 py-2 border rounded-lg outline-none"
@@ -2863,22 +3149,31 @@ function App() {
                   >
                     <div>
                       <p className="font-bold text-slate-800">{cust.name}</p>
-                      <p className="text-xs text-slate-400">📞 {cust.phone}</p>
+                      <p className="text-xs text-slate-400">
+                        📞 {cust.phone || 'No phone saved'}
+                      </p>
                     </div>
-                    <div className="flex items-center gap-4">
+                    <div className="flex flex-wrap items-center justify-end gap-2">
                       <div className="text-right">
                         <p className="text-lg font-extrabold text-amber-700">₹{cust.balance}</p>
                         <p className="text-[11px] text-slate-400">Outstanding</p>
                       </div>
-                      {Number(cust.balance) > 0 && (
+                      <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => sendKhataReminder(cust)}
+                          onClick={() => sendKhataWhatsAppReminder(cust)}
                           className="px-3 py-1.5 bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 rounded-lg text-xs font-bold"
                         >
-                          💬 Remind
+                          📲 WhatsApp Reminder / Receipt
                         </button>
-                      )}
+                        <button
+                          type="button"
+                          onClick={() => handlePrintKhataReceipt(cust)}
+                          className="px-3 py-1.5 bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 rounded-lg text-xs font-bold"
+                        >
+                          🧾 Receipt
+                        </button>
+                      </div>
                     </div>
                   </div>
                 ))}
