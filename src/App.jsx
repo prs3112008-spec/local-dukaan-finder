@@ -4,6 +4,7 @@ import {
   FUZZY_THRESHOLD,
   similarity,
   generateAutoAliases,
+  fetchDynamicMultilingualAliases,
   matchWithMasterCatalog,
   getLiveVisualSuggestions,
   getFallbackProductSvg,
@@ -976,11 +977,15 @@ function App() {
     }
 
     setUploadingItem(true);
-    const generatedAliases = generateAutoAliases(cleanName);
+    let generatedAliases = generateAutoAliases(cleanName);
     let masterProductId = existingMasterMatch?.id || null;
     let resolvedImageUrl = existingMasterMatch?.image_url || null;
 
     try {
+      if (existingMasterMatch || (dbConnected && supabase && session?.user?.id)) {
+        generatedAliases = await fetchDynamicMultilingualAliases(cleanName);
+      }
+
       const uploadProductPhoto = async () => {
         const ext = newItemPhotoFile.name.split('.').pop() || 'jpg';
         const filePath = `${session.user.id}/${Date.now()}.${ext}`;

@@ -119,6 +119,63 @@ export function generateAutoAliases(itemName = '') {
   return Array.from(aliasSet);
 }
 
+export async function fetchDynamicMultilingualAliases(itemName = '') {
+  const localAliases = generateAutoAliases(itemName);
+  const cleanName = String(itemName || '').trim();
+  if (
+    !cleanName ||
+    typeof navigator === 'undefined' ||
+    navigator.onLine === false ||
+    typeof fetch !== 'function' ||
+    typeof AbortController === 'undefined'
+  ) {
+    return localAliases;
+  }
+
+  const translations = await Promise.all(
+    ['hi', 'gu'].map(async (language) => {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 2500);
+      try {
+        const response = await fetch(
+          `https://api.mymemory.translated.net/get?q=${encodeURIComponent(
+            cleanName
+          )}&langpair=en%7C${language}`,
+          { signal: controller.signal }
+        );
+        if (!response.ok) return null;
+
+        const result = await response.json();
+        if (Number(result?.responseStatus) !== 200) return null;
+        return typeof result?.responseData?.translatedText === 'string'
+          ? result.responseData.translatedText
+          : null;
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    })
+  );
+
+  const aliases = new Map(localAliases.map((alias) => [alias.toLowerCase(), alias]));
+  for (const translation of translations) {
+    if (!translation) continue;
+    const normalizedTranslation = normalizeHinglishPhonetics(translation);
+    if (!normalizedTranslation) continue;
+    const translatedAliases = [
+      normalizedTranslation,
+      ...generateAutoAliases(normalizedTranslation)
+    ];
+    for (const alias of translatedAliases) {
+      const key = alias.toLowerCase();
+      if (key && !aliases.has(key)) aliases.set(key, alias);
+    }
+  }
+
+  return Array.from(aliases.values());
+}
+
 export function matchTokenWithItem(tok, itemName) {
   const token = String(tok || '').toLowerCase().trim();
   const item = String(itemName || '').toLowerCase().trim();
