@@ -20,7 +20,13 @@ import { detectDevicePlatform } from './utils/devicePlatform';
 const FALLBACK_STORE_ID = 3; // Rudra Daily Essentials
 
 function App() {
-  const [view, setView] = useState('home');
+  const hasPasswordRecoveryParams =
+    typeof window !== 'undefined' &&
+    (window.location.hash.includes('type=recovery') ||
+      window.location.search.includes('type=recovery'));
+  const [view, setView] = useState(() =>
+    hasPasswordRecoveryParams ? 'shopkeeper' : 'home'
+  );
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedArea, setSelectedArea] = useState('All');
   const [inStockOnly, setInStockOnly] = useState(false);
@@ -34,6 +40,13 @@ function App() {
   const [authError, setAuthError] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [resetEmailSent, setResetEmailSent] = useState(false);
+  const [isPasswordRecovery, setIsPasswordRecovery] = useState(hasPasswordRecoveryParams);
+  const [newPasswordInput, setNewPasswordInput] = useState('');
+  const [confirmNewPasswordInput, setConfirmNewPasswordInput] = useState('');
+  const [showNewPassword, setShowNewPassword] = useState(false);
+  const [passwordUpdateMessage, setPasswordUpdateMessage] = useState('');
+  const [passwordUpdateError, setPasswordUpdateError] = useState('');
+  const [updatingPassword, setUpdatingPassword] = useState(false);
   const [deviceInfo, setDeviceInfo] = useState(() => detectDevicePlatform());
 
   // New Store Onboarding States
@@ -115,13 +128,19 @@ function App() {
   // Listen to Supabase Auth Session
   useEffect(() => {
     if (!supabase) return;
+
     supabase.auth.getSession().then(({ data: { session: currentSession } }) => {
       setSession(currentSession);
     });
+
     const {
       data: { subscription }
-    } = supabase.auth.onAuthStateChange((_event, updatedSession) => {
-      setSession(updatedSession);
+    } = supabase.auth.onAuthStateChange((event, currentSession) => {
+      setSession(currentSession);
+      if (event === 'PASSWORD_RECOVERY') {
+        setIsPasswordRecovery(true);
+        setView('shopkeeper');
+      }
     });
     return () => subscription.unsubscribe();
   }, []);
@@ -321,6 +340,52 @@ function App() {
       setAuthError(err.message || 'Could not send password reset email.');
     } finally {
       setAuthLoading(false);
+    }
+  };
+
+  const handleUpdatePassword = async (e) => {
+    e.preventDefault();
+    setPasswordUpdateError('');
+    setPasswordUpdateMessage('');
+
+    if (newPasswordInput.length < 6) {
+      setPasswordUpdateError('Password must be at least 6 characters long.');
+      return;
+    }
+    if (newPasswordInput !== confirmNewPasswordInput) {
+      setPasswordUpdateError('Passwords do not match.');
+      return;
+    }
+    if (!supabase) {
+      setPasswordUpdateError('Supabase connection is offline.');
+      return;
+    }
+
+    setUpdatingPassword(true);
+    try {
+      const { error } = await supabase.auth.updateUser({
+        password: newPasswordInput
+      });
+
+      if (error) {
+        setPasswordUpdateError(error.message);
+        return;
+      }
+
+      setPasswordUpdateMessage(
+        '✓ New password saved! You can use this password to sign in anytime.'
+      );
+      setNewPasswordInput('');
+      setConfirmNewPasswordInput('');
+      window.history.replaceState({}, document.title, window.location.pathname);
+      setTimeout(() => {
+        setIsPasswordRecovery(false);
+        setPasswordUpdateMessage('');
+      }, 1500);
+    } catch (err) {
+      setPasswordUpdateError(err.message || 'Could not update your password.');
+    } finally {
+      setUpdatingPassword(false);
     }
   };
 
@@ -1205,7 +1270,93 @@ function App() {
           </div>
         )}
 
-        {view === 'shopkeeper' && !session && (
+        {view === 'shopkeeper' && isPasswordRecovery && (
+          <div className="max-w-md mx-auto bg-white border border-indigo-200 rounded-2xl shadow-lg p-6 mt-6">
+            <div className="text-center mb-5">
+              <div className="text-3xl mb-2">🔐</div>
+              <h2 className="text-xl font-extrabold text-slate-900">Set Your New Password</h2>
+              <p className="text-xs text-slate-500 mt-1">
+                Create a permanent password for{' '}
+                <strong>{session?.user?.email || 'your shopkeeper account'}</strong> so you can
+                sign in normally next time.
+              </p>
+            </div>
+
+            <form onSubmit={handleUpdatePassword} className="space-y-4">
+              <div>
+                <label className="block text-xs font-bold uppercase tracking-wide text-slate-600 mb-1">
+                  New Password
+                </label>
+                <div className="relative">
+                  <input
+                    type={showNewPassword ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    autoComplete="new-password"
+                    placeholder="Minimum 6 characters"
+                    value={newPasswordInput}
+                    onChange={(e) => setNewPasswordInput(e.target.value)}
+                    className="w-full p-3 pr-11 border border-slate-300 rounded-xl focus:border-indigo-500 outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowNewPassword((prev) => !prev)}
+                    aria-label={showNewPassword ? 'Hide new password' : 'Show new password'}
+                    className="absolute inset-y-0 right-0 px-3 flex items-center text-slate-500 hover:text-slate-800"
+                  >
+                    {showNewPassword ? '🙈' : '👁️'}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold uppercase tracking-wide text-slate-600 mb-1">
+                  Confirm New Password
+                </label>
+                <input
+                  type={showNewPassword ? 'text' : 'password'}
+                  required
+                  minLength={6}
+                  autoComplete="new-password"
+                  placeholder="Re-enter your new password"
+                  value={confirmNewPasswordInput}
+                  onChange={(e) => setConfirmNewPasswordInput(e.target.value)}
+                  className="w-full p-3 border border-slate-300 rounded-xl focus:border-indigo-500 outline-none"
+                />
+              </div>
+
+              {passwordUpdateError && (
+                <p className="text-xs font-semibold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg p-2.5">
+                  {passwordUpdateError}
+                </p>
+              )}
+              {passwordUpdateMessage && (
+                <p className="text-xs font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg p-2.5">
+                  {passwordUpdateMessage}
+                </p>
+              )}
+
+              <div className="flex gap-2">
+                <button
+                  type="submit"
+                  disabled={updatingPassword}
+                  className="flex-1 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold transition disabled:opacity-60"
+                >
+                  {updatingPassword ? 'Saving Password...' : 'Save New Password'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsPasswordRecovery(false)}
+                  className="px-4 py-3 rounded-xl border border-slate-300 text-slate-600 font-semibold hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+
+        {view === 'shopkeeper' && !session && !isPasswordRecovery && (
           <div className={`max-w-md mx-auto ${platformSurfaceClass} p-8 shadow-lg mt-4`}>
             <div className="text-center mb-6">
               <div className="text-3xl mb-2">🔐</div>
@@ -1354,7 +1505,7 @@ function App() {
           </div>
         )}
 
-        {view === 'shopkeeper' && session && dbConnected && !ownedStore && (
+        {view === 'shopkeeper' && session && dbConnected && !ownedStore && !isPasswordRecovery && (
           <div className="max-w-lg mx-auto bg-white rounded-2xl p-8 border border-slate-200 shadow-lg mt-4">
             <div className="flex justify-between items-center mb-4">
               <div>
@@ -1444,20 +1595,38 @@ function App() {
           </div>
         )}
 
-        {view === 'shopkeeper' && session && (!dbConnected || ownedStore) && (
+        {view === 'shopkeeper' &&
+          session &&
+          (!dbConnected || ownedStore) &&
+          !isPasswordRecovery && (
           <div className="space-y-6">
             <div className="bg-white px-5 py-3 rounded-xl border border-slate-200 shadow-sm flex flex-wrap justify-between items-center gap-2">
               <div className="text-xs text-slate-600">
                 Logged in as <span className="font-bold text-slate-900">{session.user.email}</span> • Managing{' '}
                 <span className="font-bold text-emerald-700">{activeStoreName}</span>
               </div>
-              <button
-                type="button"
-                onClick={handleLogout}
-                className="px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold"
-              >
-                Logout
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPasswordUpdateError('');
+                    setPasswordUpdateMessage('');
+                    setNewPasswordInput('');
+                    setConfirmNewPasswordInput('');
+                    setIsPasswordRecovery(true);
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs font-bold"
+                >
+                  🔑 Change Password
+                </button>
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  className="px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold"
+                >
+                  Sign Out
+                </button>
+              </div>
             </div>
 
             <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
