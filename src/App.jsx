@@ -20,6 +20,20 @@ import { detectDevicePlatform } from './utils/devicePlatform';
 
 const FALLBACK_STORE_ID = 3; // Rudra Daily Essentials
 
+function computeStockStatus(qty, lowThreshold = 3) {
+  if (qty <= 0) return 'out_of_stock';
+  if (qty <= lowThreshold) return 'low_stock';
+  return 'in_stock';
+}
+
+function getStockQuantity(item) {
+  const quantity = Number(item?.stock_qty);
+  if (Number.isInteger(quantity) && quantity >= 0) return quantity;
+  if (item?.status === 'out_of_stock') return 0;
+  if (item?.status === 'low_stock') return 3;
+  return 10;
+}
+
 function readDraftItem() {
   try {
     const storedDraft = localStorage.getItem('dukaan_draft_item');
@@ -27,11 +41,15 @@ function readDraftItem() {
     return {
       newItemName: typeof draft.newItemName === 'string' ? draft.newItemName : '',
       newItemPrice: typeof draft.newItemPrice === 'string' ? draft.newItemPrice : '',
-      newItemUnit: typeof draft.newItemUnit === 'string' ? draft.newItemUnit : '1kg'
+      newItemUnit: typeof draft.newItemUnit === 'string' ? draft.newItemUnit : '1kg',
+      newItemStockQty:
+        typeof draft.newItemStockQty === 'string' || typeof draft.newItemStockQty === 'number'
+          ? String(draft.newItemStockQty)
+          : '10'
     };
   } catch (error) {
     console.error('Could not restore add-item draft:', error);
-    return { newItemName: '', newItemPrice: '', newItemUnit: '1kg' };
+    return { newItemName: '', newItemPrice: '', newItemUnit: '1kg', newItemStockQty: '10' };
   }
 }
 
@@ -78,6 +96,9 @@ function App() {
   const [realtimeLive, setRealtimeLive] = useState(false);
   const [remoteStores, setRemoteStores] = useState([]);
   const [masterProducts, setMasterProducts] = useState([]);
+  const [customerOrders, setCustomerOrders] = useState([]);
+  const [submittingOrderStoreId, setSubmittingOrderStoreId] = useState(null);
+  const [completingOrderIds, setCompletingOrderIds] = useState([]);
   const [demandRequests, setDemandRequests] = useState([]);
   const [demandItemName, setDemandItemName] = useState('');
   const [demandQty, setDemandQty] = useState(2);
@@ -100,6 +121,7 @@ function App() {
   const [newItemInput, setNewItemInput] = useState(draftItem.newItemName);
   const [newItemPrice, setNewItemPrice] = useState(draftItem.newItemPrice);
   const [newItemUnit, setNewItemUnit] = useState(draftItem.newItemUnit);
+  const [newItemStockQty, setNewItemStockQty] = useState(draftItem.newItemStockQty);
   const [newItemPhotoFile, setNewItemPhotoFile] = useState(null);
   const [newItemPhotoPreview, setNewItemPhotoPreview] = useState('');
   const [uploadingItem, setUploadingItem] = useState(false);
@@ -223,6 +245,19 @@ function App() {
       }
 
       if (session?.user?.id) {
+        const { data: ordersData, error: ordersError } = await supabase
+          .from('customer_orders')
+          .select('*')
+          .eq('store_id', matchedStoreId)
+          .eq('status', 'pending')
+          .order('created_at', { ascending: false });
+        if (ordersError) throw ordersError;
+        setCustomerOrders(ordersData || []);
+      } else {
+        setCustomerOrders([]);
+      }
+
+      if (session?.user?.id) {
         const { data: khataData, error: kErr } = await supabase
           .from('khata_customers')
           .select('*')
@@ -302,6 +337,13 @@ function App() {
           void fetchSupabaseData();
         }
       )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'customer_orders' },
+        () => {
+          void fetchSupabaseData();
+        }
+      )
       .subscribe((status) => {
         setRealtimeLive(status === 'SUBSCRIBED');
       });
@@ -317,7 +359,12 @@ function App() {
   }, [shopkeeperItems]);
 
   useEffect(() => {
-    if (!newItemInput.trim() && !newItemPrice.trim() && newItemUnit === '1kg') {
+    if (
+      !newItemInput.trim() &&
+      !newItemPrice.trim() &&
+      newItemUnit === '1kg' &&
+      newItemStockQty === '10'
+    ) {
       localStorage.removeItem('dukaan_draft_item');
       return;
     }
@@ -327,10 +374,11 @@ function App() {
       JSON.stringify({
         newItemName: newItemInput,
         newItemPrice,
-        newItemUnit
+        newItemUnit,
+        newItemStockQty
       })
     );
-  }, [newItemInput, newItemPrice, newItemUnit]);
+  }, [newItemInput, newItemPrice, newItemUnit, newItemStockQty]);
 
   useEffect(() => {
     localStorage.setItem('ldf_khata_customers', JSON.stringify(khataCustomers));
@@ -521,7 +569,15 @@ function App() {
   const areas = ['All', ...Array.from(new Set(allStores.map((s) => s.area)))];
 
   const existingMasterMatch = masterProducts.find(
-    (mp) => matchWithMasterCatalog(newItemInput, mp.canonical_name, masterProducts)
+    (mp) =>
+      (mp.canonical_name || '').toLowerCase().trim() === newItemInput.toLowerCase().trim()
+  );
+  const hasRealCatalogPhoto = Boolean(
+    existingMasterMatch?.image_url &&
+      !existingMasterMatch.image_url.startsWith('data:image/svg+xml') &&
+      !existingMasterMatch.image_url.includes('placeholder') &&
+    (existingMasterMatch.canonical_name || '').toLowerCase().trim() ===
+        newItemInput.toLowerCase().trim()
   );
 
   const shopkeeperAutoSuggestions =
@@ -718,26 +774,83 @@ function App() {
   };
 
   const toggleCartItem = (storeId, item) => {
-    if (item.status === 'out_of_stock') return;
+    if (item.status === 'out_of_stock' || getStockQuantity(item) <= 0) return;
     setCart((prev) => {
       const storeCart = prev[storeId] || [];
       const exists = storeCart.some((i) => i.name === item.name);
       const updated = exists
         ? storeCart.filter((i) => i.name !== item.name)
-        : [...storeCart, item];
+        : [...storeCart, { ...item, qty: 1 }];
       return { ...prev, [storeId]: updated };
     });
   };
 
-  const sendWhatsAppOrder = (store) => {
+  const updateCartItemQuantity = (storeId, item, delta) => {
+    setCart((prev) => {
+      const storeCart = prev[storeId] || [];
+      const updated = storeCart.map((cartItem) => {
+        if (cartItem.id !== item.id) return cartItem;
+        const nextQty = Math.min(
+          getStockQuantity(item),
+          Math.max(1, Number(cartItem.qty || 1) + delta)
+        );
+        return { ...cartItem, qty: nextQty };
+      });
+      return { ...prev, [storeId]: updated };
+    });
+  };
+
+  const sendWhatsAppOrder = async (store) => {
     const selected = cart[store.id] || [];
-    const message =
-      selected.length > 0
-        ? `Hello ${store.name}, I found your shop on Local Dukaan Finder. Please pack these items:\n\n${selected
-            .map((i, idx) => `${idx + 1}. ${i.name} (${i.unit}) - ₹${i.price}`)
-            .join('\n')}\n\nEstimated Total: ₹${selected.reduce((sum, i) => sum + Number(i.price), 0)}`
-        : `Hello ${store.name}, I saw on Local Dukaan Finder that you stock "${searchQuery.trim() || 'groceries'}". Is it available right now?`;
-    window.open(`https://wa.me/${store.phone}?text=${encodeURIComponent(message)}`, '_blank');
+    if (selected.length === 0) {
+      const message = `Hello ${store.name}, I saw on Local Dukaan Finder that you stock "${searchQuery.trim() || 'groceries'}". Is it available right now?`;
+      window.open(`https://wa.me/${store.phone}?text=${encodeURIComponent(message)}`, '_blank');
+      return;
+    }
+
+    if (!dbConnected || !supabase || selected.some((item) => !item.id)) {
+      alert('Live ordering is unavailable right now. Please try again after reconnecting to the store catalog.');
+      return;
+    }
+
+    const whatsappWindow = window.open('about:blank', '_blank');
+    if (!whatsappWindow) {
+      alert('Allow pop-ups to continue to WhatsApp.');
+      return;
+    }
+
+    setSubmittingOrderStoreId(store.id);
+    try {
+      const orderId = crypto.randomUUID();
+      const orderItems = selected.map((item) => ({
+        store_item_id: item.id,
+        name: item.name,
+        unit: item.unit,
+        price: Number(item.price),
+        qty: Number(item.qty) || 1
+      }));
+      const { error } = await supabase.from('customer_orders').insert([
+        { id: orderId, store_id: store.id, items: orderItems, status: 'pending' }
+      ]);
+      if (error) throw error;
+
+      const message =
+        `Hello ${store.name}, I found your shop on Local Dukaan Finder. Order ref: ${orderId
+          .slice(0, 8)
+          .toUpperCase()}. Please confirm these items:\n\n${selected
+          .map((item, idx) => `${idx + 1}. ${item.qty || 1} x ${item.name} (${item.unit}) - ₹${item.price} each`)
+          .join('\n')}\n\nEstimated Total: ₹${selected.reduce(
+          (sum, item) => sum + Number(item.price) * (Number(item.qty) || 1),
+          0
+        )}`;
+      whatsappWindow.location.href = `https://wa.me/${store.phone}?text=${encodeURIComponent(message)}`;
+      setCart((prev) => ({ ...prev, [store.id]: [] }));
+    } catch (error) {
+      whatsappWindow.close();
+      alert(`Could not submit the order for shopkeeper confirmation: ${error.message}`);
+    } finally {
+      setSubmittingOrderStoreId(null);
+    }
   };
 
   const openGoogleMaps = (lat, lng) => {
@@ -850,14 +963,36 @@ function App() {
     const cleanName = newItemInput.trim();
     if (!cleanName) return;
 
-    setUploadingItem(true);
     const price = parseFloat(newItemPrice) || 50;
     const unit = newItemUnit.trim() || '1 unit';
+    const stockQty = Number(newItemStockQty);
+    if (!Number.isInteger(stockQty) || stockQty < 0) {
+      alert('Stock quantity must be a whole number greater than or equal to zero.');
+      return;
+    }
+    if (newItemPhotoFile && (!dbConnected || !supabase || !session?.user?.id)) {
+      alert('Connect to the live store database before uploading a product photo.');
+      return;
+    }
+
+    setUploadingItem(true);
     const generatedAliases = generateAutoAliases(cleanName);
     let masterProductId = existingMasterMatch?.id || null;
     let resolvedImageUrl = existingMasterMatch?.image_url || null;
 
     try {
+      const uploadProductPhoto = async () => {
+        const ext = newItemPhotoFile.name.split('.').pop() || 'jpg';
+        const filePath = `${session.user.id}/${Date.now()}.${ext}`;
+        const { error } = await supabase.storage
+          .from('product-images')
+          .upload(filePath, newItemPhotoFile, { upsert: true });
+        if (error) throw new Error(`Could not upload product photo: ${error.message}`);
+        const { data } = supabase.storage.from('product-images').getPublicUrl(filePath);
+        if (!data?.publicUrl) throw new Error('Could not get the uploaded product photo URL.');
+        return data.publicUrl;
+      };
+
       if (existingMasterMatch) {
         const mergedAliases = (existingMasterMatch.local_aliases || '')
           .split(',')
@@ -872,30 +1007,32 @@ function App() {
         }
 
         const mergedAliasString = mergedAliases.join(', ');
+        const masterUpdates = {};
+        if (mergedAliasString !== (existingMasterMatch.local_aliases || '')) {
+          masterUpdates.local_aliases = mergedAliasString;
+        }
+        if (newItemPhotoFile) {
+          masterUpdates.image_url = await uploadProductPhoto();
+        }
         let updatedMaster = {
           ...existingMasterMatch,
-          local_aliases: mergedAliasString
+          ...masterUpdates
         };
 
-        if (
-          mergedAliasString !== (existingMasterMatch.local_aliases || '') &&
-          dbConnected &&
-          supabase
-        ) {
+        if (Object.keys(masterUpdates).length > 0 && dbConnected && supabase) {
           const { data, error } = await supabase
             .from('master_products')
-            .update({ local_aliases: mergedAliasString })
+            .update(masterUpdates)
             .eq('id', existingMasterMatch.id)
             .select()
             .single();
 
           if (error || !data) {
-            alert(
-              `Could not update shared product aliases: ${
+            throw new Error(
+              `Could not update shared product details: ${
                 error?.message || 'No updated product was returned.'
               }`
             );
-            return;
           }
           updatedMaster = data;
         }
@@ -909,21 +1046,7 @@ function App() {
         resolvedImageUrl = updatedMaster.image_url || null;
       } else if (!existingMasterMatch && dbConnected && supabase && session?.user?.id) {
         if (newItemPhotoFile) {
-          const ext = newItemPhotoFile.name.split('.').pop() || 'jpg';
-          const filePath = `${session.user.id}/${Date.now()}.${ext}`;
-          const { error: uploadErr } = await supabase.storage
-            .from('product-images')
-            .upload(filePath, newItemPhotoFile, { upsert: true });
-
-          if (uploadErr) {
-            alert(`Could not upload product photo: ${uploadErr.message}`);
-            return;
-          }
-
-          const { data: pubData } = supabase.storage
-            .from('product-images')
-            .getPublicUrl(filePath);
-          resolvedImageUrl = pubData?.publicUrl || null;
+          resolvedImageUrl = await uploadProductPhoto();
         }
 
         const { data: createdMaster, error: masterErr } = await supabase
@@ -941,8 +1064,11 @@ function App() {
           .single();
 
         if (masterErr || !createdMaster) {
-          alert(`Could not add product to the shared catalog: ${masterErr?.message || 'No product was returned.'}`);
-          return;
+          throw new Error(
+            `Could not add product to the shared catalog: ${
+              masterErr?.message || 'No product was returned.'
+            }`
+          );
         }
 
         masterProductId = createdMaster.id;
@@ -957,7 +1083,8 @@ function App() {
         price,
         unit,
         image_url: resolvedImageUrl,
-        status: 'in_stock'
+        stock_qty: stockQty,
+        status: computeStockStatus(stockQty)
       };
 
       if (dbConnected && supabase) {
@@ -967,8 +1094,7 @@ function App() {
           .select()
           .single();
         if (error || !data) {
-          alert(`Could not add item: ${error?.message || 'No item was returned.'}`);
-          return;
+          throw new Error(`Could not add item: ${error?.message || 'No item was returned.'}`);
         }
         setShopkeeperItems((prev) => [data, ...prev]);
       } else {
@@ -978,29 +1104,87 @@ function App() {
       setNewItemInput('');
       setNewItemPrice('');
       setNewItemUnit('1kg');
+      setNewItemStockQty('10');
       if (newItemPhotoPreview) URL.revokeObjectURL(newItemPhotoPreview);
       setNewItemPhotoFile(null);
       setNewItemPhotoPreview('');
+    } catch (error) {
+      alert(error.message);
     } finally {
       setUploadingItem(false);
     }
   };
 
-  const cycleItemStatus = async (idx) => {
-    const order = ['in_stock', 'low_stock', 'out_of_stock'];
+  const adjustStockQuantity = async (idx, delta) => {
     const target = shopkeeperItems[idx];
     if (!target) return;
-    const nextStatus = order[(order.indexOf(target.status) + 1) % order.length];
-
-    setShopkeeperItems((prev) =>
-      prev.map((item, i) => (i === idx ? { ...item, status: nextStatus } : item))
-    );
+    const nextQty = Math.max(0, getStockQuantity(target) + delta);
 
     if (dbConnected && supabase && target.id) {
-      await supabase
-        .from('store_items')
-        .update({ status: nextStatus, updated_at: new Date().toISOString() })
-        .eq('id', target.id);
+      const { data: updatedItem, error } = await supabase.rpc('adjust_store_item_stock', {
+        p_item_id: target.id,
+        p_delta: delta
+      });
+      if (error) {
+        alert(`Could not update stock quantity: ${error.message}`);
+        return;
+      }
+      if (!updatedItem) {
+        alert('Could not confirm stock quantity update: No item was returned.');
+        return;
+      }
+      setShopkeeperItems((prev) => prev.map((item, i) => (i === idx ? updatedItem : item)));
+      setRemoteStores((prev) =>
+        prev.map((store) =>
+          store.id === activeStoreId
+            ? {
+                ...store,
+                items: store.items.map((item) =>
+                  item.id === target.id ? updatedItem : item
+                )
+              }
+            : store
+        )
+      );
+      return;
+    }
+
+    const updatedItem = {
+      ...target,
+      stock_qty: nextQty,
+      status: computeStockStatus(nextQty),
+      updated_at: new Date().toISOString()
+    };
+    setShopkeeperItems((prev) => prev.map((item, i) => (i === idx ? updatedItem : item)));
+    setRemoteStores((prev) =>
+      prev.map((store) =>
+        store.id === activeStoreId
+          ? {
+              ...store,
+              items: store.items.map((item) => (item.id === target.id ? updatedItem : item))
+            }
+          : store
+      )
+    );
+  };
+
+  const completeCustomerOrder = async (order) => {
+    if (!supabase || !dbConnected) {
+      alert('The live store database is unavailable. Reconnect before confirming an order.');
+      return;
+    }
+    setCompletingOrderIds((prev) => [...prev, order.id]);
+    try {
+      const { error } = await supabase.rpc('complete_customer_order', {
+        p_order_id: order.id
+      });
+      if (error) throw error;
+      setCustomerOrders((prev) => prev.filter((pendingOrder) => pendingOrder.id !== order.id));
+      await fetchSupabaseData();
+    } catch (error) {
+      alert(`Could not confirm order and deduct stock: ${error.message}`);
+    } finally {
+      setCompletingOrderIds((prev) => prev.filter((id) => id !== order.id));
     }
   };
 
@@ -1411,7 +1595,10 @@ function App() {
               <div className="grid md:grid-cols-2 gap-5">
                 {filteredStores.map((store) => {
                   const storeCart = cart[store.id] || [];
-                  const basketTotal = storeCart.reduce((sum, i) => sum + Number(i.price), 0);
+                  const basketTotal = storeCart.reduce(
+                    (sum, item) => sum + Number(item.price) * (Number(item.qty) || 1),
+                    0
+                  );
                   const queryTokens = (searchQuery || '')
                     .trim()
                     .toLowerCase()
@@ -1446,7 +1633,8 @@ function App() {
                             </span>
                             {storeCart.length > 0 && (
                               <span className="text-xs font-bold text-emerald-700">
-                                {storeCart.length} selected (₹{basketTotal})
+                                {storeCart.reduce((sum, item) => sum + (Number(item.qty) || 1), 0)} items
+                                (₹{basketTotal})
                               </span>
                             )}
                           </div>
@@ -1461,7 +1649,8 @@ function App() {
                                     matchWithMasterCatalog(t, item.name, masterProducts)
                                   );
                                 const isSelected = storeCart.some((c) => c.name === item.name);
-                                const isOut = item.status === 'out_of_stock';
+                                const isOut =
+                                  item.status === 'out_of_stock' || getStockQuantity(item) <= 0;
 
                                 return (
                                   <button
@@ -1488,15 +1677,53 @@ function App() {
                                 );
                               })}
                           </div>
+                          {storeCart.length > 0 && (
+                            <div className="mt-2 space-y-1.5">
+                              {storeCart.map((item) => (
+                                <div
+                                  key={item.id || item.name}
+                                  className="flex items-center justify-between gap-2 rounded-lg bg-emerald-50 px-2.5 py-1.5 text-xs"
+                                >
+                                  <span className="font-semibold text-slate-700">{item.name}</span>
+                                  <div className="flex items-center gap-2">
+                                    <button
+                                      type="button"
+                                      aria-label={`Decrease ${item.name} quantity`}
+                                      disabled={Number(item.qty) <= 1}
+                                      onClick={() => updateCartItemQuantity(store.id, item, -1)}
+                                      className="h-6 w-6 rounded border border-emerald-200 font-bold disabled:opacity-40"
+                                    >
+                                      −
+                                    </button>
+                                    <span className="min-w-4 text-center font-bold">{item.qty}</span>
+                                    <button
+                                      type="button"
+                                      aria-label={`Increase ${item.name} quantity`}
+                                      disabled={Number(item.qty) >= getStockQuantity(item)}
+                                      onClick={() => updateCartItemQuantity(store.id, item, 1)}
+                                      className="h-6 w-6 rounded border border-emerald-200 font-bold disabled:opacity-40"
+                                    >
+                                      +
+                                    </button>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
                         </div>
                       </div>
 
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 mt-5">
                         <button
                           onClick={() => sendWhatsAppOrder(store)}
-                          className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-2.5 rounded-xl text-xs transition-all shadow-sm"
+                          disabled={submittingOrderStoreId === store.id}
+                          className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-bold py-2.5 rounded-xl text-xs transition-all shadow-sm"
                         >
-                          💬 {storeCart.length > 0 ? `Order (${storeCart.length} • ₹${basketTotal})` : 'Ask on WhatsApp'}
+                          💬 {submittingOrderStoreId === store.id
+                            ? 'Submitting...'
+                            : storeCart.length > 0
+                            ? `Order (${storeCart.length} • ₹${basketTotal})`
+                            : 'Ask on WhatsApp'}
                         </button>
                         <button
                           type="button"
@@ -1992,7 +2219,7 @@ function App() {
                     📦 Live Inventory Desk ({activeStoreName})
                   </h3>
                   <p className="text-xs text-slate-400">
-                    Click any item's status pill to toggle In Stock / Low Stock / Out of Stock.
+                    Adjust exact quantities; stock badges update automatically.
                   </p>
                 </div>
                 <button
@@ -2005,7 +2232,7 @@ function App() {
               </div>
 
               <form onSubmit={handleAddItem} className="mt-4 space-y-3">
-                <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">
                   <input
                     type="text"
                     placeholder="Item name (e.g. Amul Gold Milk, Balaji Wafers)"
@@ -2018,6 +2245,16 @@ function App() {
                     placeholder="Price (₹)"
                     value={newItemPrice}
                     onChange={(e) => setNewItemPrice(e.target.value)}
+                    className="p-2.5 border rounded-xl focus:border-emerald-500 outline-none"
+                  />
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    aria-label="Stock quantity"
+                    placeholder="Stock Qty"
+                    value={newItemStockQty}
+                    onChange={(e) => setNewItemStockQty(e.target.value)}
                     className="p-2.5 border rounded-xl focus:border-emerald-500 outline-none"
                   />
                   <div className="flex gap-2">
@@ -2061,31 +2298,40 @@ function App() {
                   </div>
                 )}
 
-                {existingMasterMatch && (
-                  <div className="flex items-center gap-3 bg-emerald-50 border border-emerald-200 p-2.5 rounded-xl">
+                {hasRealCatalogPhoto && (
+                  <div className="flex flex-wrap items-center gap-3 bg-emerald-50 border border-emerald-200 p-2.5 rounded-xl">
                     <img
                       src={
+                        newItemPhotoPreview ||
                         existingMasterMatch.image_url ||
                         getFallbackProductSvg(existingMasterMatch.canonical_name)
                       }
                       alt={existingMasterMatch.canonical_name}
                       className="w-10 h-10 rounded-lg object-cover border bg-white"
                     />
-                    <div className="text-xs">
-                      <span className="font-bold text-emerald-800">
-                        ✓ Photo & Hindi/Gujarati/Hinglish names already linked
-                      </span>
-                      <p className="text-emerald-700">{existingMasterMatch.canonical_name}</p>
-                    </div>
+                    <span className="text-xs font-bold text-emerald-800">
+                      ✓ Photo & Hindi/Gujarati/Hinglish names already linked
+                    </span>
+                    <label className="text-xs font-bold text-indigo-700 hover:underline cursor-pointer">
+                      📷 Replace Photo
+                      <input
+                        type="file"
+                        accept="image/*"
+                        onChange={handleProductPhotoChange}
+                        className="hidden"
+                      />
+                    </label>
                   </div>
                 )}
 
-                {newItemInput.trim().length >= 2 && !existingMasterMatch && (
+                {newItemInput.trim().length >= 2 && !hasRealCatalogPhoto && (
                   <div className="flex flex-wrap items-center gap-3 bg-indigo-50/70 border border-indigo-200 p-3 rounded-xl">
                     <label className="bg-white border border-indigo-300 hover:border-indigo-500 text-indigo-700 text-xs font-bold px-3 py-2 rounded-lg cursor-pointer shadow-sm">
                       📷{' '}
                       {newItemPhotoFile
                         ? 'Change Photo'
+                        : existingMasterMatch
+                        ? 'Upload / Replace Photo'
                         : 'Add 1 Photo (Auto-generates Hindi, Gujarati & Hinglish search tags)'}
                       <input
                         type="file"
@@ -2114,13 +2360,33 @@ function App() {
                     <div>
                       <div className="font-bold text-sm text-slate-800">{item.name}</div>
                       <div className="text-xs text-slate-500">
-                        ₹{item.price} / {item.unit}
+                          ₹{item.price} / {item.unit}
                       </div>
                     </div>
-                    <div className="flex items-center gap-1.5">
-                      <button type="button" onClick={() => cycleItemStatus(idx)}>
-                        {statusBadge(item.status)}
-                      </button>
+                      <div className="flex flex-col items-end gap-1.5">
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            aria-label={`Decrease ${item.name} stock`}
+                            disabled={getStockQuantity(item) <= 0}
+                            onClick={() => adjustStockQuantity(idx, -1)}
+                            className="h-7 w-7 rounded-lg border border-slate-300 bg-white font-bold disabled:opacity-40"
+                          >
+                            −
+                          </button>
+                          <span className="min-w-16 text-center text-xs font-bold text-slate-700">
+                            {getStockQuantity(item)} {item.unit}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label={`Increase ${item.name} stock`}
+                            onClick={() => adjustStockQuantity(idx, 1)}
+                            className="h-7 w-7 rounded-lg border border-slate-300 bg-white font-bold"
+                          >
+                            +
+                          </button>
+                        </div>
+                        {statusBadge(computeStockStatus(getStockQuantity(item)))}
                       <button
                         type="button"
                         onClick={() => deleteShopItem(idx)}
@@ -2134,6 +2400,57 @@ function App() {
                 ))}
               </div>
             </div>
+
+            {customerOrders.length > 0 && (
+              <div className="bg-white border border-amber-200 rounded-2xl p-5 shadow-sm">
+                <div className="mb-4">
+                  <h3 className="text-lg font-extrabold text-slate-900">
+                    🛎️ Customer WhatsApp Orders
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Confirm completed orders here to deduct their quantities from inventory.
+                  </p>
+                </div>
+                <div className="space-y-3">
+                  {customerOrders.map((order) => {
+                    const orderItems = Array.isArray(order.items) ? order.items : [];
+                    const orderTotal = orderItems.reduce(
+                      (sum, item) => sum + Number(item.price || 0) * Number(item.qty || 1),
+                      0
+                    );
+                    return (
+                      <div
+                        key={order.id}
+                        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3"
+                      >
+                        <div>
+                          <div className="text-xs font-bold text-slate-500">
+                            Order {String(order.id).slice(0, 8)} ·{' '}
+                            {new Date(order.created_at).toLocaleString()}
+                          </div>
+                          <div className="mt-1 text-sm font-semibold text-slate-800">
+                            {orderItems
+                              .map((item) => `${item.qty} × ${item.name} (${item.unit})`)
+                              .join(', ')}
+                          </div>
+                          <div className="text-xs text-slate-500">Estimated total: ₹{orderTotal}</div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={completingOrderIds.includes(order.id)}
+                          onClick={() => completeCustomerOrder(order)}
+                          className="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-500 disabled:opacity-60"
+                        >
+                          {completingOrderIds.includes(order.id)
+                            ? 'Confirming...'
+                            : 'Confirm Order & Deduct Stock'}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             <div className="mt-6 bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
