@@ -163,6 +163,7 @@ function App() {
   const [ocrEditableTokens, setOcrEditableTokens] = useState([]);
   const [ocrConfirmed, setOcrConfirmed] = useState(false);
   const [isListening, setIsListening] = useState(false);
+  const [voiceStatus, setVoiceStatus] = useState('');
   const [searchMode, setSearchMode] = useState('or');
 
   const speechSupported =
@@ -751,7 +752,10 @@ function App() {
   const activeStoreItems = activeStoreObj?.items || shopkeeperItems;
   const lowStockItems = activeStoreItems.filter(
     (item) =>
-      (Number(item.stock_qty) || 0) <= (Number(item.low_stock_threshold) || 3)
+      item.status === 'low_stock' ||
+      item.status === 'out_of_stock' ||
+      (item.stock_qty != null &&
+        Number(item.stock_qty) <= Number(item.low_stock_threshold ?? 3))
   );
 
   const filteredDemandRows = demandRequests.filter((request) => {
@@ -981,36 +985,90 @@ function App() {
       });
   };
 
-  const startVoiceRecognition = async (target = 'customer') => {
+  const startVoiceRecognition = (target = 'customer') => {
     if (!speechSupported) {
-      alert('Voice recognition is not supported in this browser. Please use Chrome.');
-      return;
-    }
-    try {
-      if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-        await navigator.mediaDevices.getUserMedia({ audio: true });
-      }
-    } catch {
-      alert('Microphone access was denied.');
+      setVoiceStatus('Voice recognition is not supported in this browser');
       return;
     }
 
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-    const recognition = new SpeechRecognition();
-    recognition.continuous = false;
-    recognition.lang = voiceLang;
-    recognition.interimResults = false;
+    let hasRetriedEnglish = false;
+    let retryEnglishOnEnd = false;
+    let speechReceived = false;
+    let voiceErrorMessage = '';
 
-    recognition.onstart = () => setIsListening(true);
-    recognition.onresult = (event) => {
-      const spokenText = event.results[0][0].transcript.replace(/[.]/g, '').trim();
-      if (target === 'customer') setSearchQuery(spokenText);
-      else if (target === 'shopkeeper') setNewItemInput(spokenText);
-      setIsListening(false);
+    const startRecognition = (language) => {
+      const recognition = new SpeechRecognition();
+      recognition.continuous = false;
+      recognition.interimResults = true;
+      recognition.maxAlternatives = 3;
+      recognition.lang = language;
+
+      recognition.onstart = () => {
+        setIsListening(true);
+        setVoiceStatus('Listening...');
+      };
+      recognition.onresult = (event) => {
+        const transcript = Array.from(event.results)
+          .map((result) => result[0]?.transcript || '')
+          .join(' ')
+          .replace(/[.]/g, '')
+          .trim();
+        if (!transcript) return;
+
+        speechReceived = true;
+        if (target === 'customer') setSearchQuery(transcript);
+        else if (target === 'shopkeeper') setNewItemInput(transcript);
+      };
+      recognition.onerror = (event) => {
+        setIsListening(false);
+        if (
+          event.error === 'language-not-supported' &&
+          language !== 'en-IN' &&
+          !hasRetriedEnglish
+        ) {
+          hasRetriedEnglish = true;
+          retryEnglishOnEnd = true;
+          setVoiceLang('en-IN');
+          const languageName = language === 'gu-IN' ? 'Gujarati' : 'Hindi';
+          setVoiceStatus(`${languageName} voice unavailable on this browser, switching to English`);
+          return;
+        }
+
+        voiceErrorMessage =
+          event.error === 'no-speech'
+            ? 'No speech heard — try again'
+            : event.error === 'not-allowed' || event.error === 'service-not-allowed'
+            ? 'Microphone access was denied — check browser permissions'
+            : `Voice search failed${event.error ? ` (${event.error})` : ''} — try again`;
+        setVoiceStatus(voiceErrorMessage);
+      };
+      recognition.onend = () => {
+        setIsListening(false);
+        if (retryEnglishOnEnd) {
+          retryEnglishOnEnd = false;
+          speechReceived = false;
+          voiceErrorMessage = '';
+          window.setTimeout(() => startRecognition('en-IN'), 0);
+          return;
+        }
+        if (!speechReceived && !voiceErrorMessage) {
+          setVoiceStatus('No speech heard — try again');
+        } else if (speechReceived && !voiceErrorMessage) {
+          setVoiceStatus('');
+        }
+      };
+
+      try {
+        recognition.start();
+      } catch (error) {
+        setIsListening(false);
+        voiceErrorMessage = error.message || 'Could not start voice search — try again';
+        setVoiceStatus(voiceErrorMessage);
+      }
     };
-    recognition.onerror = () => setIsListening(false);
-    recognition.onend = () => setIsListening(false);
-    recognition.start();
+
+    startRecognition(voiceLang);
   };
 
   const handleSelectMasterSuggestion = (mp) => {
@@ -1500,33 +1558,48 @@ function App() {
                     📷 Scan Slip
                     <input type="file" accept="image/*" onChange={handleImageUpload} className="hidden" />
                   </label>
-                  <button
-                    type="button"
-                    onClick={() => startVoiceRecognition('customer')}
-                    className="bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold px-3 py-2 rounded-lg shadow-sm"
-                  >
-                    🎙️ {isListening ? 'Listening...' : 'Voice'}
-                  </button>
-                  <div
-                    role="group"
-                    aria-label="Voice search language"
-                    className="inline-flex rounded-lg border border-indigo-200 bg-white p-0.5"
-                  >
-                    {VOICE_LANGUAGES.map((language) => (
+                  <div className="flex flex-col items-start gap-1">
+                    <div className="flex items-center gap-1.5">
                       <button
-                        key={language.value}
                         type="button"
-                        aria-pressed={voiceLang === language.value}
-                        onClick={() => setVoiceLang(language.value)}
-                        className={`rounded-md px-2 py-1.5 text-xs font-bold ${
-                          voiceLang === language.value
-                            ? 'bg-indigo-600 text-white'
-                            : 'text-indigo-700 hover:bg-indigo-50'
+                        onClick={() => startVoiceRecognition('customer')}
+                        className="bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold px-3 py-2 rounded-lg shadow-sm"
+                      >
+                        🎙️ {isListening ? 'Listening...' : 'Voice'}
+                      </button>
+                      <div
+                        role="group"
+                        aria-label="Voice search language"
+                        className="inline-flex rounded-lg border border-indigo-200 bg-white p-0.5"
+                      >
+                        {VOICE_LANGUAGES.map((language) => (
+                          <button
+                            key={language.value}
+                            type="button"
+                            aria-pressed={voiceLang === language.value}
+                            onClick={() => setVoiceLang(language.value)}
+                            className={`rounded-md px-2 py-1.5 text-xs font-bold ${
+                              voiceLang === language.value
+                                ? 'bg-indigo-600 text-white'
+                                : 'text-indigo-700 hover:bg-indigo-50'
+                            }`}
+                          >
+                            {language.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    {voiceStatus && (
+                      <span
+                        role="status"
+                        aria-live="polite"
+                        className={`max-w-64 text-[10px] leading-tight ${
+                          voiceStatus === 'Listening...' ? 'text-indigo-700' : 'text-rose-700'
                         }`}
                       >
-                        {language.label}
-                      </button>
-                    ))}
+                        {voiceStatus}
+                      </span>
+                    )}
                   </div>
                   <button
                     type="button"
@@ -2309,71 +2382,6 @@ function App() {
               </div>
             </div>
 
-            {lowStockItems.length > 0 && (
-              <div className="rounded-2xl border border-rose-200 bg-rose-50 p-5 shadow-sm">
-                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                  <h3 className="text-lg font-extrabold text-rose-800">
-                    🚨 Low-Stock Reorder Alert
-                  </h3>
-                  <span className="rounded-full bg-white px-2.5 py-1 text-xs font-bold text-rose-700">
-                    {lowStockItems.length} item{lowStockItems.length === 1 ? '' : 's'} need restock
-                  </span>
-                </div>
-                <div className="mb-4 grid gap-2 sm:grid-cols-2">
-                  {lowStockItems.map((item) => {
-                    const reorderKey = String(item.id ?? item.name);
-                    return (
-                      <div
-                        key={reorderKey}
-                        className="flex items-center justify-between gap-3 rounded-xl border border-rose-100 bg-white p-3"
-                      >
-                        <div>
-                          <div className="text-sm font-bold text-slate-800">{item.name}</div>
-                          <div className="text-xs text-slate-500">
-                            Current: {Number(item.stock_qty) || 0} {item.unit || 'unit'}
-                          </div>
-                        </div>
-                        <label className="flex items-center gap-2 text-xs font-semibold text-slate-600">
-                          Reorder
-                          <input
-                            type="number"
-                            min="1"
-                            step="1"
-                            aria-label={`Reorder quantity for ${item.name}`}
-                            value={reorderQuantities[reorderKey] ?? 10}
-                            onChange={(event) =>
-                              setReorderQuantities((prev) => ({
-                                ...prev,
-                                [reorderKey]: event.target.value
-                              }))
-                            }
-                            className="w-20 rounded-lg border border-slate-300 p-2 text-sm text-slate-900"
-                          />
-                        </label>
-                      </div>
-                    );
-                  })}
-                </div>
-                <div className="flex flex-col gap-2 sm:flex-row">
-                  <input
-                    type="tel"
-                    aria-label="Wholesaler WhatsApp phone"
-                    placeholder="Wholesaler WhatsApp phone (optional)"
-                    value={wholesalerPhone}
-                    onChange={(event) => setWholesalerPhone(event.target.value)}
-                    className="min-w-0 flex-1 rounded-xl border border-rose-200 bg-white p-2.5 text-sm outline-none focus:border-rose-400"
-                  />
-                  <button
-                    type="button"
-                    onClick={sendWholesaleRestock}
-                    className="rounded-xl bg-rose-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-rose-500"
-                  >
-                    📲 Send Wholesale Restock on WhatsApp
-                  </button>
-                </div>
-              </div>
-            )}
-
             <div className={`${platformSurfaceClass} p-6`}>
               <div className="flex justify-between items-center">
                 <div>
@@ -2392,6 +2400,71 @@ function App() {
                   🎙️ {isListening ? 'Listening...' : 'Speak Item'}
                 </button>
               </div>
+
+              {lowStockItems.length > 0 && (
+                <div className="mt-4 rounded-2xl border border-rose-200 bg-rose-50 p-5 shadow-sm">
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-lg font-extrabold text-rose-800">
+                      🚨 Low-Stock Reorder Alert
+                    </h3>
+                    <span className="rounded-full bg-white px-2.5 py-1 text-xs font-bold text-rose-700">
+                      {lowStockItems.length} item{lowStockItems.length === 1 ? '' : 's'} need restock
+                    </span>
+                  </div>
+                  <div className="mb-4 grid gap-2 sm:grid-cols-2">
+                    {lowStockItems.map((item) => {
+                      const reorderKey = String(item.id ?? item.name);
+                      return (
+                        <div
+                          key={reorderKey}
+                          className="flex items-center justify-between gap-3 rounded-xl border border-rose-100 bg-white p-3"
+                        >
+                          <div>
+                            <div className="text-sm font-bold text-slate-800">{item.name}</div>
+                            <div className="text-xs text-slate-500">
+                              Current: {Number(item.stock_qty) || 0} {item.unit || 'unit'}
+                            </div>
+                          </div>
+                          <label className="flex items-center gap-2 text-xs font-semibold text-slate-600">
+                            Reorder
+                            <input
+                              type="number"
+                              min="1"
+                              step="1"
+                              aria-label={`Reorder quantity for ${item.name}`}
+                              value={reorderQuantities[reorderKey] ?? 10}
+                              onChange={(event) =>
+                                setReorderQuantities((prev) => ({
+                                  ...prev,
+                                  [reorderKey]: event.target.value
+                                }))
+                              }
+                              className="w-20 rounded-lg border border-slate-300 p-2 text-sm text-slate-900"
+                            />
+                          </label>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <input
+                      type="tel"
+                      aria-label="Wholesaler WhatsApp phone"
+                      placeholder="Wholesaler WhatsApp phone (optional)"
+                      value={wholesalerPhone}
+                      onChange={(event) => setWholesalerPhone(event.target.value)}
+                      className="min-w-0 flex-1 rounded-xl border border-rose-200 bg-white p-2.5 text-sm outline-none focus:border-rose-400"
+                    />
+                    <button
+                      type="button"
+                      onClick={sendWholesaleRestock}
+                      className="rounded-xl bg-rose-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-rose-500"
+                    >
+                      📲 Send Wholesale Restock on WhatsApp
+                    </button>
+                  </div>
+                </div>
+              )}
 
               <form onSubmit={handleAddItem} className="mt-4 space-y-3">
                 <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">
