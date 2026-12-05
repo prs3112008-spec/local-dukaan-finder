@@ -20,6 +20,11 @@ import { supabase } from './lib/supabase';
 import { detectDevicePlatform } from './utils/devicePlatform';
 
 const FALLBACK_STORE_ID = 3; // Rudra Daily Essentials
+const VOICE_LANGUAGES = [
+  { value: 'en-IN', label: 'EN' },
+  { value: 'hi-IN', label: 'हिं' },
+  { value: 'gu-IN', label: 'ગુજ' }
+];
 
 function computeStockStatus(qty, lowThreshold = 3) {
   if (qty <= 0) return 'out_of_stock';
@@ -54,6 +59,13 @@ function readDraftItem() {
   }
 }
 
+function readVoiceLanguage() {
+  const savedLanguage = localStorage.getItem('dukaan_voice_lang');
+  return VOICE_LANGUAGES.some((language) => language.value === savedLanguage)
+    ? savedLanguage
+    : 'en-IN';
+}
+
 function App() {
   const hasPasswordRecoveryParams =
     typeof window !== 'undefined' &&
@@ -65,6 +77,7 @@ function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedArea, setSelectedArea] = useState('All');
   const [inStockOnly, setInStockOnly] = useState(false);
+  const [voiceLang, setVoiceLang] = useState(readVoiceLanguage);
 
   // Supabase Auth States
   const [session, setSession] = useState(null);
@@ -126,6 +139,10 @@ function App() {
   const [newItemPhotoFile, setNewItemPhotoFile] = useState(null);
   const [newItemPhotoPreview, setNewItemPhotoPreview] = useState('');
   const [uploadingItem, setUploadingItem] = useState(false);
+  const [wholesalerPhone, setWholesalerPhone] = useState(
+    () => localStorage.getItem('dukaan_wholesaler_phone') || ''
+  );
+  const [reorderQuantities, setReorderQuantities] = useState({});
 
   // Khata Ledger
   const [khataCustomers, setKhataCustomers] = useState(() => {
@@ -358,6 +375,18 @@ function App() {
   useEffect(() => {
     localStorage.setItem('ldf_shop_items', JSON.stringify(shopkeeperItems));
   }, [shopkeeperItems]);
+
+  useEffect(() => {
+    localStorage.setItem('dukaan_voice_lang', voiceLang);
+  }, [voiceLang]);
+
+  useEffect(() => {
+    if (wholesalerPhone) {
+      localStorage.setItem('dukaan_wholesaler_phone', wholesalerPhone);
+    } else {
+      localStorage.removeItem('dukaan_wholesaler_phone');
+    }
+  }, [wholesalerPhone]);
 
   useEffect(() => {
     if (
@@ -719,6 +748,11 @@ function App() {
 
   const activeStoreObj = allStores.find((store) => store.id === activeStoreId);
   const activeStoreArea = (activeStoreObj?.area || '').toLowerCase().trim();
+  const activeStoreItems = activeStoreObj?.items || shopkeeperItems;
+  const lowStockItems = activeStoreItems.filter(
+    (item) =>
+      (Number(item.stock_qty) || 0) <= (Number(item.low_stock_threshold) || 3)
+  );
 
   const filteredDemandRows = demandRequests.filter((request) => {
     if (demandAnalyticsTab === 'store') {
@@ -854,6 +888,43 @@ function App() {
     }
   };
 
+  const sendWholesaleRestock = () => {
+    const restockLines = lowStockItems.map((item) => {
+      const reorderKey = String(item.id ?? item.name);
+      const reorderQty = Number(reorderQuantities[reorderKey] ?? 10);
+      return {
+        item,
+        reorderQty
+      };
+    });
+
+    if (restockLines.some(({ reorderQty }) => !Number.isInteger(reorderQty) || reorderQty <= 0)) {
+      alert('Enter a whole-number reorder quantity greater than zero for each item.');
+      return;
+    }
+
+    const phoneDigits = wholesalerPhone.replace(/\D/g, '');
+    if (phoneDigits && (phoneDigits.length < 10 || phoneDigits.length > 15)) {
+      alert('Enter a valid wholesaler WhatsApp number, or leave it blank to choose a contact in WhatsApp.');
+      return;
+    }
+
+    const message = [
+      `Wholesale restock request for ${activeStoreName}`,
+      `Area: ${activeStoreObj?.area || 'Vadodara'}`,
+      '',
+      ...restockLines.map(
+        ({ item, reorderQty }) => `${item.name} — ${reorderQty} ${item.unit || 'unit'}`
+      )
+    ].join('\n');
+    const recipient = phoneDigits.length === 10 ? `91${phoneDigits}` : phoneDigits;
+    const whatsappUrl = recipient
+      ? `https://wa.me/${recipient}?text=${encodeURIComponent(message)}`
+      : `https://wa.me/?text=${encodeURIComponent(message)}`;
+    const whatsappWindow = window.open(whatsappUrl, '_blank');
+    if (!whatsappWindow) alert('Allow pop-ups to open WhatsApp.');
+  };
+
   const openGoogleMaps = (lat, lng) => {
     window.open(`https://www.google.com/maps/search/?api=1&query=${lat},${lng}`, '_blank');
   };
@@ -927,7 +998,7 @@ function App() {
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     const recognition = new SpeechRecognition();
     recognition.continuous = false;
-    recognition.lang = 'en-IN';
+    recognition.lang = voiceLang;
     recognition.interimResults = false;
 
     recognition.onstart = () => setIsListening(true);
@@ -1436,6 +1507,27 @@ function App() {
                   >
                     🎙️ {isListening ? 'Listening...' : 'Voice'}
                   </button>
+                  <div
+                    role="group"
+                    aria-label="Voice search language"
+                    className="inline-flex rounded-lg border border-indigo-200 bg-white p-0.5"
+                  >
+                    {VOICE_LANGUAGES.map((language) => (
+                      <button
+                        key={language.value}
+                        type="button"
+                        aria-pressed={voiceLang === language.value}
+                        onClick={() => setVoiceLang(language.value)}
+                        className={`rounded-md px-2 py-1.5 text-xs font-bold ${
+                          voiceLang === language.value
+                            ? 'bg-indigo-600 text-white'
+                            : 'text-indigo-700 hover:bg-indigo-50'
+                        }`}
+                      >
+                        {language.label}
+                      </button>
+                    ))}
+                  </div>
                   <button
                     type="button"
                     onClick={detectLocation}
@@ -2216,6 +2308,71 @@ function App() {
                 <div className="text-xs text-rose-500 font-bold uppercase">Total Udhaar</div>
               </div>
             </div>
+
+            {lowStockItems.length > 0 && (
+              <div className="rounded-2xl border border-rose-200 bg-rose-50 p-5 shadow-sm">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-lg font-extrabold text-rose-800">
+                    🚨 Low-Stock Reorder Alert
+                  </h3>
+                  <span className="rounded-full bg-white px-2.5 py-1 text-xs font-bold text-rose-700">
+                    {lowStockItems.length} item{lowStockItems.length === 1 ? '' : 's'} need restock
+                  </span>
+                </div>
+                <div className="mb-4 grid gap-2 sm:grid-cols-2">
+                  {lowStockItems.map((item) => {
+                    const reorderKey = String(item.id ?? item.name);
+                    return (
+                      <div
+                        key={reorderKey}
+                        className="flex items-center justify-between gap-3 rounded-xl border border-rose-100 bg-white p-3"
+                      >
+                        <div>
+                          <div className="text-sm font-bold text-slate-800">{item.name}</div>
+                          <div className="text-xs text-slate-500">
+                            Current: {Number(item.stock_qty) || 0} {item.unit || 'unit'}
+                          </div>
+                        </div>
+                        <label className="flex items-center gap-2 text-xs font-semibold text-slate-600">
+                          Reorder
+                          <input
+                            type="number"
+                            min="1"
+                            step="1"
+                            aria-label={`Reorder quantity for ${item.name}`}
+                            value={reorderQuantities[reorderKey] ?? 10}
+                            onChange={(event) =>
+                              setReorderQuantities((prev) => ({
+                                ...prev,
+                                [reorderKey]: event.target.value
+                              }))
+                            }
+                            className="w-20 rounded-lg border border-slate-300 p-2 text-sm text-slate-900"
+                          />
+                        </label>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <input
+                    type="tel"
+                    aria-label="Wholesaler WhatsApp phone"
+                    placeholder="Wholesaler WhatsApp phone (optional)"
+                    value={wholesalerPhone}
+                    onChange={(event) => setWholesalerPhone(event.target.value)}
+                    className="min-w-0 flex-1 rounded-xl border border-rose-200 bg-white p-2.5 text-sm outline-none focus:border-rose-400"
+                  />
+                  <button
+                    type="button"
+                    onClick={sendWholesaleRestock}
+                    className="rounded-xl bg-rose-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-rose-500"
+                  >
+                    📲 Send Wholesale Restock on WhatsApp
+                  </button>
+                </div>
+              </div>
+            )}
 
             <div className={`${platformSurfaceClass} p-6`}>
               <div className="flex justify-between items-center">
