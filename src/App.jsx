@@ -2098,7 +2098,7 @@ function App() {
 
   return (
     <div
-      className="min-h-screen bg-slate-50 pb-24 font-sans text-slate-800 md:pb-28"
+      className="min-h-screen bg-slate-50 pb-32 font-sans text-slate-800"
     >
       {view === 'home' ? (
         <header className="bg-gradient-to-r from-indigo-600 via-purple-600 to-indigo-700 text-white py-10 px-4 text-center shadow-lg">
@@ -3575,14 +3575,17 @@ function App() {
                   <UserRoundPlus className="h-4 w-4" aria-hidden="true" />
                   Add New Customer
                 </h4>
-                <form onSubmit={handleAddCustomer} className="mt-2 grid grid-cols-1 md:grid-cols-2 gap-3">
+                <form
+                  onSubmit={handleAddCustomer}
+                  className="mt-2 grid grid-cols-1 items-start gap-3 md:grid-cols-2"
+                >
                   <input
                     type="text"
                     placeholder="Customer name..."
                     required
                     value={newCustomerName}
                     onChange={(e) => setNewCustomerName(e.target.value)}
-                    className="px-3 py-2 border rounded-lg outline-none"
+                    className="self-start px-3 py-2 border rounded-lg outline-none"
                   />
                   <div className="grid gap-2">
                     <div className="flex flex-col gap-2 sm:flex-row">
