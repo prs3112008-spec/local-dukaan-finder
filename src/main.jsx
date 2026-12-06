@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { registerSW } from 'virtual:pwa-register'
 import './index.css'
 import App from './App.jsx'
+import { logDevWarning } from './utils/errors'
 
 const updateSW = registerSW({
   immediate: true,
@@ -24,7 +25,7 @@ const updateSW = registerSW({
         }
       } catch (error) {
         if (navigator.onLine) {
-          console.warn('PWA update check failed:', error)
+          logDevWarning('PWA update check failed:', error)
         }
       }
     }

@@ -45,6 +45,31 @@ import {
 } from './data/stores';
 import { supabase } from './lib/supabase';
 import { detectDevicePlatform } from './utils/devicePlatform';
+import { logDevError, toSafeUserError } from './utils/errors';
+import {
+  claimCooldown,
+  clearFailedAttempts,
+  getBackoffRemainingMs,
+  RATE_LIMIT_CONFIG,
+  recordFailedAttempt
+} from './utils/rateLimiter';
+import {
+  customerDemandSchema,
+  getValidationMessage,
+  inventoryItemSchema,
+  indianPhoneSchema,
+  khataCustomerSchema,
+  khataTransactionSchema,
+  loginSchema,
+  normalizeIndianPhone,
+  passwordResetRequestSchema,
+  passwordUpdateSchema,
+  signupSchema,
+  stockUpdateSchema,
+  storeRegistrationSchema,
+  validateProductImage,
+  wholesaleRestockSchema
+} from './utils/validation';
 
 const FALLBACK_STORE_ID = 3; // Rudra Daily Essentials
 const VOICE_LANGUAGES = [
@@ -81,7 +106,7 @@ function readDraftItem() {
           : '10'
     };
   } catch (error) {
-    console.error('Could not restore add-item draft:', error);
+    logDevError('Could not restore add-item draft:', error);
     return { newItemName: '', newItemPrice: '', newItemUnit: '1kg', newItemStockQty: '10' };
   }
 }
@@ -100,14 +125,13 @@ function readKhataEntries() {
       ? savedEntries
       : {};
   } catch (error) {
-    console.error('Could not restore Khata transaction history:', error);
+    logDevError('Could not restore Khata transaction history:', error);
     return {};
   }
 }
 
 function normalizeKhataPhone(value = '') {
-  const digits = String(value).replace(/\D/g, '');
-  return digits.length > 10 ? digits.slice(-10) : digits;
+  return normalizeIndianPhone(value);
 }
 
 function generateKhataOtp() {
@@ -145,7 +169,7 @@ function readPendingKhataOtp() {
     window.sessionStorage.removeItem('dukaan_pending_khata_otp');
     return null;
   } catch (error) {
-    console.error('Could not restore pending Khata OTP:', error);
+    logDevError('Could not restore pending Khata OTP:', error);
     return null;
   }
 }
@@ -426,7 +450,7 @@ function App() {
 
       setDbConnected(true);
     } catch (err) {
-      console.error('Supabase fetch error (using local fallback):', err);
+      logDevError('Store data fetch failed:', err);
       setDbConnected(false);
     } finally {
       setDbLoading(false);
@@ -566,30 +590,47 @@ function App() {
   // Auth Handlers
   const handleAuthSubmit = async (e) => {
     e.preventDefault();
+    const schema = authMode === 'login' ? loginSchema : signupSchema;
+    const validation = schema.safeParse({ email: authEmail, password: authPassword });
+    if (!validation.success) {
+      setAuthError(getValidationMessage(validation.error));
+      return;
+    }
+
     if (!supabase) {
       setAuthError('Online shopkeeper services are not configured.');
       return;
     }
+    const rateLimitKey = 'shopkeeper-auth';
+    const remainingMs = getBackoffRemainingMs(rateLimitKey, RATE_LIMIT_CONFIG.auth);
+    if (remainingMs > 0) {
+      setAuthError(`Please wait ${Math.ceil(remainingMs / 1000)} seconds before trying again.`);
+      return;
+    }
+
     setAuthLoading(true);
     setAuthError('');
 
     try {
       if (authMode === 'login') {
         const { error } = await supabase.auth.signInWithPassword({
-          email: authEmail.trim(),
-          password: authPassword
+          email: validation.data.email,
+          password: validation.data.password
         });
         if (error) throw error;
       } else {
         const { error } = await supabase.auth.signUp({
-          email: authEmail.trim(),
-          password: authPassword
+          email: validation.data.email,
+          password: validation.data.password
         });
         if (error) throw error;
       }
+      clearFailedAttempts(rateLimitKey);
       setAuthPassword('');
     } catch (err) {
-      setAuthError(err.message || 'Authentication failed.');
+      logDevError('Shopkeeper authentication failed:', err);
+      recordFailedAttempt(rateLimitKey, RATE_LIMIT_CONFIG.auth);
+      setAuthError(toSafeUserError(err, 'Could not authenticate your account. Please try again.'));
     } finally {
       setAuthLoading(false);
     }
@@ -598,28 +639,39 @@ function App() {
   const handleForgotPassword = async () => {
     setAuthError('');
     setResetEmailSent(false);
-    const email = authEmail.trim();
-    if (!email) {
-      setAuthError('Enter your shopkeeper email address above first, then tap Forgot Password.');
+    const validation = passwordResetRequestSchema.safeParse({ email: authEmail });
+    if (!validation.success) {
+      setAuthError(getValidationMessage(validation.error));
       return;
     }
     if (!supabase) {
       setAuthError("You're offline. Reconnect and try again.");
       return;
     }
+    const rateLimitKey = 'password-reset';
+    const remainingMs = getBackoffRemainingMs(rateLimitKey, RATE_LIMIT_CONFIG.passwordReset);
+    if (remainingMs > 0) {
+      setAuthError(`Please wait ${Math.ceil(remainingMs / 1000)} seconds before trying again.`);
+      return;
+    }
 
     setAuthLoading(true);
     try {
-      const { error } = await supabase.auth.resetPasswordForEmail(email, {
+      const { error } = await supabase.auth.resetPasswordForEmail(validation.data.email, {
         redirectTo: window.location.origin
       });
       if (error) {
-        setAuthError(error.message);
+        logDevError('Password reset request failed:', error);
+        recordFailedAttempt(rateLimitKey, RATE_LIMIT_CONFIG.passwordReset);
+        setAuthError(toSafeUserError(error, 'Could not send the password reset email.'));
       } else {
+        clearFailedAttempts(rateLimitKey);
         setResetEmailSent(true);
       }
     } catch (err) {
-      setAuthError(err.message || 'Could not send password reset email.');
+      logDevError('Password reset request failed:', err);
+      recordFailedAttempt(rateLimitKey, RATE_LIMIT_CONFIG.passwordReset);
+      setAuthError(toSafeUserError(err, 'Could not send the password reset email.'));
     } finally {
       setAuthLoading(false);
     }
@@ -630,12 +682,12 @@ function App() {
     setPasswordUpdateError('');
     setPasswordUpdateMessage('');
 
-    if (newPasswordInput.length < 6) {
-      setPasswordUpdateError('Password must be at least 6 characters long.');
-      return;
-    }
-    if (newPasswordInput !== confirmNewPasswordInput) {
-      setPasswordUpdateError('Passwords do not match.');
+    const validation = passwordUpdateSchema.safeParse({
+      password: newPasswordInput,
+      confirmPassword: confirmNewPasswordInput
+    });
+    if (!validation.success) {
+      setPasswordUpdateError(getValidationMessage(validation.error));
       return;
     }
     if (!supabase) {
@@ -646,11 +698,14 @@ function App() {
     setUpdatingPassword(true);
     try {
       const { error } = await supabase.auth.updateUser({
-        password: newPasswordInput
+        password: validation.data.password
       });
 
       if (error) {
-        setPasswordUpdateError(error.message);
+        logDevError('Password update failed:', error);
+        setPasswordUpdateError(
+          toSafeUserError(error, 'Could not update your password. Please try again.')
+        );
         return;
       }
 
@@ -663,46 +718,67 @@ function App() {
         setPasswordUpdateMessage('');
       }, 1500);
     } catch (err) {
-      setPasswordUpdateError(err.message || 'Could not update your password.');
+      logDevError('Password update failed:', err);
+      setPasswordUpdateError(
+        toSafeUserError(err, 'Could not update your password. Please try again.')
+      );
     } finally {
       setUpdatingPassword(false);
     }
   };
 
   const handleLogout = async () => {
-    if (supabase) {
-      await supabase.auth.signOut();
+    try {
+      if (supabase) {
+        const { error } = await supabase.auth.signOut();
+        if (error) throw error;
+      }
+      setSession(null);
+    } catch (error) {
+      logDevError('Shopkeeper sign out failed:', error);
+      alert(toSafeUserError(error, 'Could not sign out. Please try again.'));
     }
-    setSession(null);
   };
 
   // Register a New Store for a Newly Signed-Up Shopkeeper
   const handleCreateStore = async (e) => {
     e.preventDefault();
-    if (!supabase || !session?.user?.id || !newStoreName.trim()) return;
+    const validation = storeRegistrationSchema.safeParse({
+      name: newStoreName,
+      area: newStoreArea,
+      address: newStoreAddress,
+      phone: normalizeKhataPhone(newStorePhone)
+    });
+    if (!validation.success) {
+      alert(getValidationMessage(validation.error));
+      return;
+    }
+    if (!supabase || !session?.user?.id) {
+      alert('Sign in and reconnect before registering your store.');
+      return;
+    }
     setCreatingStore(true);
 
-    const cleanDigits = newStorePhone.replace(/\D/g, '');
-    const formattedPhone =
-      cleanDigits.length === 10 ? `91${cleanDigits}` : cleanDigits || '919825011103';
-
     const payload = {
-      name: newStoreName.trim(),
-      area: newStoreArea,
-      address: newStoreAddress.trim() || `${newStoreArea}, Vadodara`,
-      phone: formattedPhone,
+      name: validation.data.name,
+      area: validation.data.area,
+      address: validation.data.address || `${validation.data.area}, Vadodara`,
+      phone: `91${validation.data.phone}`,
       rating: '5.0',
       lat: userCoords?.lat || 22.2912,
       lng: userCoords?.lng || 73.2365,
       owner_id: session.user.id
     };
 
-    const { error } = await supabase.from('stores').insert([payload]);
-    setCreatingStore(false);
-
-    if (error) {
-      alert(`Could not register store: ${error.message}`);
+    try {
+      const { error } = await supabase.from('stores').insert([payload]);
+      if (error) throw error;
+    } catch (error) {
+      logDevError('Store registration failed:', error);
+      alert(toSafeUserError(error, 'Could not register the store. Please try again.'));
       return;
+    } finally {
+      setCreatingStore(false);
     }
 
     setNewStoreName('');
@@ -804,14 +880,32 @@ function App() {
   const handleSubmitDemandRequest = async (e) => {
     e.preventDefault();
     const cleanName = (demandItemName || searchQuery).trim();
-    if (!cleanName) return;
+    const matchedMaster = masterProducts.find(
+      (mp) => (mp.canonical_name || '').toLowerCase().trim() === cleanName.toLowerCase()
+    );
+    const validation = customerDemandSchema.safeParse({
+      itemName: cleanName,
+      quantity: demandQty,
+      unit: demandUnit || matchedMaster?.default_unit || 'unit',
+      frequency: demandFrequency
+    });
+    if (!validation.success) {
+      alert(getValidationMessage(validation.error));
+      return;
+    }
+
+    const cooldownMs = claimCooldown(
+      'customer-demand',
+      RATE_LIMIT_CONFIG.demandSubmission
+    );
+    if (cooldownMs > 0) {
+      alert(`Please wait ${Math.ceil(cooldownMs / 1000)} seconds before sending another request.`);
+      return;
+    }
 
     setSubmittingDemand(true);
     setDemandSubmittedBanner('');
 
-    const matchedMaster = masterProducts.find(
-      (mp) => (mp.canonical_name || '').toLowerCase().trim() === cleanName.toLowerCase()
-    );
     const targetStore = allStores.find((store) => store.id === demandTargetStoreId);
     const resolvedArea =
       targetStore?.area || (selectedArea && selectedArea !== 'All' ? selectedArea : 'Vadodara');
@@ -819,11 +913,11 @@ function App() {
     const payload = {
       master_product_id: matchedMaster?.id || null,
       store_id: demandTargetStoreId || null,
-      item_name: matchedMaster ? matchedMaster.canonical_name : cleanName,
+      item_name: matchedMaster ? matchedMaster.canonical_name : validation.data.itemName,
       area: resolvedArea,
-      requested_qty: Math.max(1, Number(demandQty) || 1),
-      unit: (demandUnit || matchedMaster?.default_unit || 'unit').trim() || 'unit',
-      frequency: demandFrequency,
+      requested_qty: validation.data.quantity,
+      unit: validation.data.unit,
+      frequency: validation.data.frequency,
       request_type: 'explicit',
       status: 'open'
     };
@@ -837,7 +931,8 @@ function App() {
           .single();
 
         if (error) {
-          alert(`Could not send request: ${error.message}`);
+          logDevError('Customer demand submission failed:', error);
+          alert(toSafeUserError(error, 'Could not send your request. Please try again.'));
           return;
         }
         if (!data) {
@@ -859,6 +954,9 @@ function App() {
       );
       setDemandItemName('');
       setDemandTargetStoreId(null);
+    } catch (error) {
+      logDevError('Customer demand submission failed:', error);
+      alert(toSafeUserError(error, 'Could not send your request. Please try again.'));
     } finally {
       setSubmittingDemand(false);
     }
@@ -879,13 +977,16 @@ function App() {
     if (matchingIds.length === 0) return;
 
     if (dbConnected && supabase) {
-      const { error } = await supabase
-        .from('demand_requests')
-        .update({ status: 'stocked' })
-        .in('id', matchingIds);
+      try {
+        const { error } = await supabase
+          .from('demand_requests')
+          .update({ status: 'stocked' })
+          .in('id', matchingIds);
 
-      if (error) {
-        alert(`Could not update demand status: ${error.message}`);
+        if (error) throw error;
+      } catch (error) {
+        logDevError('Demand status update failed:', error);
+        alert(toSafeUserError(error, 'Could not update the demand request. Please try again.'));
         return;
       }
     }
@@ -1032,7 +1133,10 @@ function App() {
       setCart((prev) => ({ ...prev, [store.id]: [] }));
     } catch (error) {
       whatsappWindow.close();
-      alert(`Could not submit the order for shopkeeper confirmation: ${error.message}`);
+      logDevError('Customer order submission failed:', error);
+      alert(
+        toSafeUserError(error, 'Could not submit the order for shopkeeper confirmation.')
+      );
     } finally {
       setSubmittingOrderStoreId(null);
     }
@@ -1047,27 +1151,31 @@ function App() {
         reorderQty
       };
     });
-
-    if (restockLines.some(({ reorderQty }) => !Number.isInteger(reorderQty) || reorderQty <= 0)) {
-      alert('Enter a whole-number reorder quantity greater than zero for each item.');
+    const validation = wholesaleRestockSchema.safeParse({
+      phone: wholesalerPhone,
+      items: restockLines.map(({ item, reorderQty }) => ({
+        name: item.name,
+        quantity: reorderQty
+      }))
+    });
+    if (!validation.success) {
+      alert(getValidationMessage(validation.error));
       return;
     }
 
-    const phoneDigits = wholesalerPhone.replace(/\D/g, '');
-    if (phoneDigits && (phoneDigits.length < 10 || phoneDigits.length > 15)) {
-      alert('Enter a valid wholesaler WhatsApp number, or leave it blank to choose a contact in WhatsApp.');
-      return;
-    }
-
+    const validatedLines = restockLines.map((line, index) => ({
+      ...line,
+      reorderQty: validation.data.items[index].quantity
+    }));
     const message = [
       `Wholesale restock request for ${activeStoreName}`,
       `Area: ${activeStoreObj?.area || 'Vadodara'}`,
       '',
-      ...restockLines.map(
+      ...validatedLines.map(
         ({ item, reorderQty }) => `${item.name} — ${reorderQty} × ${item.unit || 'unit'}`
       )
     ].join('\n');
-    const recipient = phoneDigits.length === 10 ? `91${phoneDigits}` : phoneDigits;
+    const recipient = validation.data.phone ? `91${validation.data.phone}` : '';
     const whatsappUrl = recipient
       ? `https://wa.me/${recipient}?text=${encodeURIComponent(message)}`
       : `https://wa.me/?text=${encodeURIComponent(message)}`;
@@ -1125,7 +1233,7 @@ function App() {
         setOcrLoading(false);
       })
       .catch((err) => {
-        console.error(err);
+        logDevError('List image reading failed:', err);
         setOcrLoading(false);
         alert('Failed to read image notes clearly.');
       });
@@ -1168,6 +1276,7 @@ function App() {
       };
       recognition.onerror = (event) => {
         setIsListening(false);
+        logDevError('Voice search failed:', event.error);
         if (
           event.error === 'language-not-supported' &&
           language !== 'en-IN' &&
@@ -1186,7 +1295,7 @@ function App() {
             ? 'No speech heard — try again'
             : event.error === 'not-allowed' || event.error === 'service-not-allowed'
             ? 'Microphone access was denied — check browser permissions'
-            : `Voice search failed${event.error ? ` (${event.error})` : ''} — try again`;
+            : 'Voice search failed. Please try again.';
         setVoiceStatus(voiceErrorMessage);
       };
       recognition.onend = () => {
@@ -1209,7 +1318,11 @@ function App() {
         recognition.start();
       } catch (error) {
         setIsListening(false);
-        voiceErrorMessage = error.message || 'Could not start voice search — try again';
+        logDevError('Voice search could not start:', error);
+        voiceErrorMessage = toSafeUserError(
+          error,
+          'Could not start voice search. Please try again.'
+        );
         setVoiceStatus(voiceErrorMessage);
       }
     };
@@ -1225,26 +1338,56 @@ function App() {
     setNewItemPhotoPreview('');
   };
 
-  const handleProductPhotoChange = (e) => {
+  const handleProductPhotoChange = async (e) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
     if (newItemPhotoPreview) URL.revokeObjectURL(newItemPhotoPreview);
+    setNewItemPhotoFile(null);
+    setNewItemPhotoPreview('');
+
+    try {
+      const validation = await validateProductImage(file);
+      if (!validation.success) {
+        alert(validation.message);
+        return;
+      }
+    } catch (error) {
+      logDevError('Product photo validation failed:', error);
+      alert(toSafeUserError(error, 'Could not verify this photo. Choose another image.'));
+      return;
+    }
+
     setNewItemPhotoFile(file);
     setNewItemPhotoPreview(URL.createObjectURL(file));
   };
 
   const handleAddItem = async (e) => {
     e.preventDefault();
-    const cleanName = newItemInput.trim();
-    if (!cleanName) return;
-
-    const price = parseFloat(newItemPrice) || 50;
-    const unit = newItemUnit.trim() || '1 unit';
-    const stockQty = Number(newItemStockQty);
-    if (!Number.isInteger(stockQty) || stockQty < 0) {
-      alert('Stock quantity must be a whole number greater than or equal to zero.');
+    const validation = inventoryItemSchema.safeParse({
+      name: newItemInput,
+      price: newItemPrice,
+      unit: newItemUnit,
+      stockQty: newItemStockQty
+    });
+    if (!validation.success) {
+      alert(getValidationMessage(validation.error));
       return;
+    }
+    const { name: cleanName, price, unit, stockQty } = validation.data;
+
+    if (newItemPhotoFile) {
+      try {
+        const photoValidation = await validateProductImage(newItemPhotoFile);
+        if (!photoValidation.success) {
+          alert(photoValidation.message);
+          return;
+        }
+      } catch (error) {
+        logDevError('Product photo validation failed:', error);
+        alert(toSafeUserError(error, 'Could not verify this photo. Choose another image.'));
+        return;
+      }
     }
     if (newItemPhotoFile && (!dbConnected || !supabase || !session?.user?.id)) {
       alert('Reconnect to your store before uploading a product photo.');
@@ -1262,12 +1405,23 @@ function App() {
       }
 
       const uploadProductPhoto = async () => {
-        const ext = newItemPhotoFile.name.split('.').pop() || 'jpg';
-        const filePath = `${session.user.id}/${Date.now()}.${ext}`;
+        const extensions = {
+          'image/jpeg': 'jpg',
+          'image/png': 'png',
+          'image/webp': 'webp'
+        };
+        const randomFilename = window.crypto?.randomUUID?.();
+        if (!randomFilename) {
+          throw new Error('Secure photo filenames are unavailable in this browser.');
+        }
+        const filePath = `${session.user.id}/${randomFilename}.${extensions[newItemPhotoFile.type]}`;
         const { error } = await supabase.storage
           .from('product-images')
-          .upload(filePath, newItemPhotoFile, { upsert: true });
-        if (error) throw new Error(`Could not upload product photo: ${error.message}`);
+          .upload(filePath, newItemPhotoFile, {
+            contentType: newItemPhotoFile.type,
+            upsert: false
+          });
+        if (error) throw error;
         const { data } = supabase.storage.from('product-images').getPublicUrl(filePath);
         if (!data?.publicUrl) throw new Error('Could not get the uploaded product photo URL.');
         return data.publicUrl;
@@ -1389,7 +1543,8 @@ function App() {
       setNewItemPhotoFile(null);
       setNewItemPhotoPreview('');
     } catch (error) {
-      alert(error.message);
+      logDevError('Inventory item creation failed:', error);
+      alert(toSafeUserError(error, 'Could not add this item. Please try again.'));
     } finally {
       setUploadingItem(false);
     }
@@ -1399,40 +1554,47 @@ function App() {
     const target = shopkeeperItems[idx];
     if (!target) return;
     const nextQty = Math.max(0, getStockQuantity(target) + delta);
+    const validation = stockUpdateSchema.safeParse({ quantity: nextQty, delta });
+    if (!validation.success) {
+      alert(getValidationMessage(validation.error));
+      return;
+    }
 
     if (dbConnected && supabase && target.id) {
-      const { data: updatedItem, error } = await supabase.rpc('adjust_store_item_stock', {
-        p_item_id: target.id,
-        p_delta: delta
-      });
-      if (error) {
-        alert(`Could not update stock quantity: ${error.message}`);
-        return;
+      try {
+        const { data: updatedItem, error } = await supabase.rpc('adjust_store_item_stock', {
+          p_item_id: target.id,
+          p_delta: validation.data.delta
+        });
+        if (error || !updatedItem) {
+          if (error) throw error;
+          alert('Could not confirm stock quantity update. Please try again.');
+          return;
+        }
+        setShopkeeperItems((prev) => prev.map((item, i) => (i === idx ? updatedItem : item)));
+        setRemoteStores((prev) =>
+          prev.map((store) =>
+            store.id === activeStoreId
+              ? {
+                  ...store,
+                  items: store.items.map((item) =>
+                    item.id === target.id ? updatedItem : item
+                  )
+                }
+              : store
+          )
+        );
+      } catch (error) {
+        logDevError('Inventory stock update failed:', error);
+        alert(toSafeUserError(error, 'Could not update stock. Please try again.'));
       }
-      if (!updatedItem) {
-        alert('Could not confirm stock quantity update: No item was returned.');
-        return;
-      }
-      setShopkeeperItems((prev) => prev.map((item, i) => (i === idx ? updatedItem : item)));
-      setRemoteStores((prev) =>
-        prev.map((store) =>
-          store.id === activeStoreId
-            ? {
-                ...store,
-                items: store.items.map((item) =>
-                  item.id === target.id ? updatedItem : item
-                )
-              }
-            : store
-        )
-      );
       return;
     }
 
     const updatedItem = {
       ...target,
-      stock_qty: nextQty,
-      status: computeStockStatus(nextQty),
+      stock_qty: validation.data.quantity,
+      status: computeStockStatus(validation.data.quantity),
       updated_at: new Date().toISOString()
     };
     setShopkeeperItems((prev) => prev.map((item, i) => (i === idx ? updatedItem : item)));
@@ -1462,7 +1624,8 @@ function App() {
       setCustomerOrders((prev) => prev.filter((pendingOrder) => pendingOrder.id !== order.id));
       await fetchSupabaseData();
     } catch (error) {
-      alert(`Could not confirm order and deduct stock: ${error.message}`);
+      logDevError('Customer order confirmation failed:', error);
+      alert(toSafeUserError(error, 'Could not confirm the order. Please try again.'));
     } finally {
       setCompletingOrderIds((prev) => prev.filter((id) => id !== order.id));
     }
@@ -1470,11 +1633,25 @@ function App() {
 
   const deleteShopItem = async (idx) => {
     const target = shopkeeperItems[idx];
-    setShopkeeperItems((prev) => prev.filter((_, i) => i !== idx));
-
+    if (!target) return;
     if (dbConnected && supabase && target?.id) {
-      await supabase.from('store_items').delete().eq('id', target.id);
+      try {
+        const { error } = await supabase.from('store_items').delete().eq('id', target.id);
+        if (error) throw error;
+      } catch (error) {
+        logDevError('Inventory item removal failed:', error);
+        alert(toSafeUserError(error, 'Could not remove this item. Please try again.'));
+        return;
+      }
     }
+    setShopkeeperItems((prev) => prev.filter((_, i) => i !== idx));
+    setRemoteStores((prev) =>
+      prev.map((store) =>
+        store.id === activeStoreId
+          ? { ...store, items: store.items.filter((item) => item.id !== target?.id) }
+          : store
+      )
+    );
   };
 
   const totalKhataBalance = khataCustomers.reduce((acc, curr) => acc + Number(curr.balance), 0);
@@ -1497,7 +1674,7 @@ function App() {
     try {
       window.sessionStorage.removeItem('dukaan_pending_khata_otp');
     } catch (error) {
-      console.error('Could not clear pending Khata OTP:', error);
+      logDevError('Could not clear pending Khata OTP:', error);
     }
   };
 
@@ -1523,8 +1700,20 @@ function App() {
   const handleSendKhataOtp = (customerId, phoneValue) => {
     const statusCustomerId = customerId == null ? null : String(customerId);
     const phone = normalizeKhataPhone(phoneValue);
-    if (phone.length !== 10) {
-      setKhataOtpStatusFor(customerId, 'Enter a valid 10-digit mobile number first.', 'error');
+    const phoneValidation = indianPhoneSchema.safeParse(phone);
+    if (!phoneValidation.success) {
+      setKhataOtpStatusFor(customerId, getValidationMessage(phoneValidation.error), 'error');
+      return;
+    }
+
+    const cooldownKey = `khata-otp:${customerId == null ? 'new' : customerId}`;
+    const cooldownMs = claimCooldown(cooldownKey, RATE_LIMIT_CONFIG.khataOtp);
+    if (cooldownMs > 0) {
+      setKhataOtpStatusFor(
+        customerId,
+        `Please wait ${Math.ceil(cooldownMs / 1000)} seconds before requesting another code.`,
+        'error'
+      );
       return;
     }
 
@@ -1532,7 +1721,12 @@ function App() {
     try {
       otp = generateKhataOtp();
     } catch (error) {
-      setKhataOtpStatusFor(customerId, error.message, 'error');
+      logDevError('Could not generate Khata OTP:', error);
+      setKhataOtpStatusFor(
+        customerId,
+        toSafeUserError(error, 'Could not create a verification code in this browser.'),
+        'error'
+      );
       return;
     }
 
@@ -1565,7 +1759,7 @@ function App() {
       );
     } catch (error) {
       stored = false;
-      console.error('Could not persist pending Khata OTP:', error);
+      logDevError('Could not persist pending Khata OTP:', error);
     }
 
     setPendingKhataOtp(challenge);
@@ -1581,6 +1775,11 @@ function App() {
 
   const handleVerifyKhataOtp = async (customerId, phoneValue, customer = null) => {
     const phone = normalizeKhataPhone(phoneValue);
+    const phoneValidation = indianPhoneSchema.safeParse(phone);
+    if (!phoneValidation.success) {
+      setKhataOtpStatusFor(customerId, getValidationMessage(phoneValidation.error), 'error');
+      return;
+    }
     const matchesCustomer =
       pendingKhataOtp &&
       String(pendingKhataOtp.customerId ?? '') === String(customerId ?? '');
@@ -1626,7 +1825,12 @@ function App() {
           .select('*')
           .single();
       } catch (error) {
-        setKhataOtpStatusFor(customerId, error.message, 'error');
+        logDevError('Khata phone verification failed:', error);
+        setKhataOtpStatusFor(
+          customerId,
+          toSafeUserError(error, 'Phone verification could not be saved. Please try again.'),
+          'error'
+        );
         return;
       }
 
@@ -1639,13 +1843,19 @@ function App() {
             .select('*')
             .single();
         } catch (error) {
-          setKhataOtpStatusFor(customerId, error.message, 'error');
+          logDevError('Khata phone update failed:', error);
+          setKhataOtpStatusFor(
+            customerId,
+            toSafeUserError(error, 'Phone verification could not be saved. Please try again.'),
+            'error'
+          );
           return;
         }
         if (result.error || !result.data) {
+          logDevError('Khata phone update failed:', result.error);
           setKhataOtpStatusFor(
             customerId,
-            result.error?.message || 'Customer phone could not be saved.',
+            toSafeUserError(result.error, 'Customer phone could not be saved.'),
             'error'
           );
           return;
@@ -1654,9 +1864,13 @@ function App() {
           'Phone saved for this session, but your store setup needs an update before verification can sync.';
         verificationTone = 'error';
       } else if (result.error || !result.data) {
+        logDevError('Khata phone verification failed:', result.error);
         setKhataOtpStatusFor(
           customerId,
-          result.error?.message || 'Customer phone verification could not be saved.',
+          toSafeUserError(
+            result.error,
+            'Customer phone verification could not be saved.'
+          ),
           'error'
         );
         return;
@@ -1684,19 +1898,18 @@ function App() {
 
   const handleAddCustomer = async (e) => {
     e.preventDefault();
-    if (!newCustomerName.trim()) return;
-    const phone = normalizeKhataPhone(newCustomerPhone);
-    if (newCustomerPhone && phone.length !== 10) {
-      setKhataOtpStatusFor(
-        null,
-        'Enter a valid 10-digit mobile number or leave the phone field empty.',
-        'error'
-      );
+    const validation = khataCustomerSchema.safeParse({
+      name: newCustomerName,
+      phone: newCustomerPhone
+    });
+    if (!validation.success) {
+      setKhataOtpStatusFor(null, getValidationMessage(validation.error), 'error');
       return;
     }
+    const { name, phone } = validation.data;
     const payload = {
       store_id: activeStoreId,
-      name: newCustomerName.trim(),
+      name,
       phone,
       phone_verified: Boolean(
         phone &&
@@ -1707,7 +1920,7 @@ function App() {
       transactions: []
     };
 
-    let insertWarning = '';
+    let insertWarning = false;
     if (dbConnected && supabase) {
       let insertPayload = { ...payload };
       let result;
@@ -1719,7 +1932,7 @@ function App() {
           .single();
         for (const columnName of ['phone_verified', 'transactions']) {
           if (result.error && isMissingSupabaseColumnError(result.error, columnName)) {
-            insertWarning = `${insertWarning}${insertWarning ? ' ' : ''}${result.error.message}`;
+            insertWarning = true;
             delete insertPayload[columnName];
             result = await supabase
               .from('khata_customers')
@@ -1729,13 +1942,19 @@ function App() {
           }
         }
       } catch (error) {
-        setKhataOtpStatusFor(null, error.message, 'error');
+        logDevError('Khata customer creation failed:', error);
+        setKhataOtpStatusFor(
+          null,
+          toSafeUserError(error, 'Customer could not be added. Please try again.'),
+          'error'
+        );
         return;
       }
       if (result.error || !result.data) {
+        logDevError('Khata customer creation failed:', result.error);
         setKhataOtpStatusFor(
           null,
-          result.error?.message || 'Customer was not created.',
+          toSafeUserError(result.error, 'Customer was not created.'),
           'error'
         );
         return;
@@ -1770,15 +1989,25 @@ function App() {
   };
 
   const handleUpdateBalance = async (type) => {
-    const amt = parseFloat(transactionAmount);
-    if (isNaN(amt) || amt <= 0 || !selectedCustomerId) return;
-    const custId = parseInt(selectedCustomerId, 10);
+    const validation = khataTransactionSchema.safeParse({
+      amount: transactionAmount,
+      customerId: selectedCustomerId,
+      type
+    });
+    if (!validation.success) {
+      alert(getValidationMessage(validation.error));
+      return;
+    }
+    const { amount: amt, customerId: custId, type: transactionType } = validation.data;
     const target = khataCustomers.find((c) => c.id === custId);
-    if (!target) return;
+    if (!target) {
+      alert('Select an existing customer.');
+      return;
+    }
 
     const balance = Math.max(0, Number(target.balance) || 0);
-    const recordedAmount = type === 'add' ? amt : Math.min(amt, balance);
-    const updated = Math.max(0, type === 'add' ? balance + amt : balance - amt);
+    const recordedAmount = transactionType === 'add' ? amt : Math.min(amt, balance);
+    const updated = Math.max(0, transactionType === 'add' ? balance + amt : balance - amt);
     const customerKey = `${activeStoreId}:${target.id}`;
     const transactionDate = new Date().toISOString();
     const existingEntries = getKhataEntries(target).map((entry) => {
@@ -1795,32 +2024,39 @@ function App() {
       ...existingEntries,
       {
         date: transactionDate,
-        label: type === 'add' ? 'Udhaar given' : 'Cash payment received',
+        label: transactionType === 'add' ? 'Udhaar given' : 'Cash payment received',
         amount: recordedAmount,
         balanceAfter: updated
       }
     ].slice(-50);
 
     if (dbConnected && supabase) {
-      const { data, error } = await supabase
-        .from('khata_customers')
-        .update({
-          balance: updated,
-          transactions: nextTransactions,
-          updated_at: transactionDate
-        })
-        .eq('id', target.id)
-        .select('*')
-        .single();
-      if (error || !data) {
-        alert(`Could not update Khata balance: ${error?.message || 'Customer was not updated.'}`);
+      try {
+        const { data, error } = await supabase
+          .from('khata_customers')
+          .update({
+            balance: updated,
+            transactions: nextTransactions,
+            updated_at: transactionDate
+          })
+          .eq('id', target.id)
+          .select('*')
+          .single();
+        if (error || !data) {
+          logDevError('Khata balance update failed:', error);
+          alert(toSafeUserError(error, 'Could not update the Khata balance. Please try again.'));
+          return;
+        }
+      } catch (error) {
+        logDevError('Khata balance update failed:', error);
+        alert(toSafeUserError(error, 'Could not update the Khata balance. Please try again.'));
         return;
       }
     }
 
     const entry = {
       date: transactionDate,
-      label: type === 'add' ? 'Udhaar given' : 'Cash payment received',
+      label: transactionType === 'add' ? 'Udhaar given' : 'Cash payment received',
       amount: recordedAmount,
       balanceAfter: updated
     };
@@ -2776,9 +3012,10 @@ function App() {
                   <input
                     type={showNewPassword ? 'text' : 'password'}
                     required
-                    minLength={6}
+                    minLength={8}
+                    maxLength={128}
                     autoComplete="new-password"
-                    placeholder="Minimum 6 characters"
+                    placeholder="Minimum 8 characters"
                     value={newPasswordInput}
                     onChange={(e) => setNewPasswordInput(e.target.value)}
                     className="w-full p-3 pr-11 border border-slate-300 rounded-xl focus:border-indigo-500 outline-none"
@@ -2805,7 +3042,8 @@ function App() {
                 <input
                   type={showNewPassword ? 'text' : 'password'}
                   required
-                  minLength={6}
+                  minLength={8}
+                  maxLength={128}
                   autoComplete="new-password"
                   placeholder="Re-enter your new password"
                   value={confirmNewPasswordInput}
@@ -2904,7 +3142,8 @@ function App() {
                   <input
                     type={showPassword ? 'text' : 'password'}
                     required
-                    minLength={6}
+                    minLength={authMode === 'signup' ? 8 : 1}
+                    maxLength={128}
                     placeholder="Enter your password"
                     value={authPassword}
                     onChange={(e) => setAuthPassword(e.target.value)}
@@ -3021,8 +3260,9 @@ function App() {
                     WhatsApp Number
                   </label>
                   <input
-                    type="text"
                     required
+                    type="tel"
+                    inputMode="numeric"
                     placeholder="9825012345"
                     value={newStorePhone}
                     onChange={(e) => setNewStorePhone(e.target.value)}
@@ -3172,6 +3412,7 @@ function App() {
                             <input
                               type="number"
                               min="1"
+                              max="1000000"
                               step="1"
                               aria-label={`Reorder quantity for ${item.name}`}
                               value={reorderQuantities[reorderKey] ?? 10}
@@ -3218,6 +3459,8 @@ function App() {
                 <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">
                   <input
                     type="text"
+                    minLength={2}
+                    maxLength={100}
                     placeholder="Item name (e.g. Amul Gold Milk, Balaji Wafers)"
                     value={newItemInput}
                     onChange={(e) => setNewItemInput(e.target.value)}
@@ -3225,6 +3468,9 @@ function App() {
                   />
                   <input
                     type="number"
+                    min="0.01"
+                    max="10000000"
+                    step="0.01"
                     placeholder="Price (₹)"
                     value={newItemPrice}
                     onChange={(e) => setNewItemPrice(e.target.value)}
@@ -3235,6 +3481,7 @@ function App() {
                     <input
                       type="number"
                       min="0"
+                      max="1000000"
                       step="1"
                       aria-label="Stock quantity"
                       value={newItemStockQty}
@@ -3247,6 +3494,8 @@ function App() {
                       Unit
                       <input
                         type="text"
+                        minLength={1}
+                        maxLength={32}
                         value={newItemUnit}
                         onChange={(e) => setNewItemUnit(e.target.value)}
                         className="w-full p-2.5 text-sm font-normal text-slate-900 border rounded-xl focus:border-emerald-500 outline-none"
@@ -3309,7 +3558,7 @@ function App() {
                       </span>
                       <input
                         type="file"
-                        accept="image/*"
+                        accept="image/jpeg,image/png,image/webp"
                         onChange={handleProductPhotoChange}
                         className="hidden"
                       />
@@ -3328,7 +3577,7 @@ function App() {
                         : 'Add a photo to help customers find this item by its Hindi, Gujarati, or Hinglish name'}
                       <input
                         type="file"
-                        accept="image/*"
+                        accept="image/jpeg,image/png,image/webp"
                         onChange={handleProductPhotoChange}
                         className="hidden"
                       />

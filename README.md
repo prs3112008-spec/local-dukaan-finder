@@ -21,6 +21,15 @@ Local Dukaan Finder brings local catalogs and buyers together. Customers can sea
 - **Payments and receipts:** include the store’s UPI ID in WhatsApp payment reminders and Khata receipts; print receipts or save them as PDF.
 - **Installable experience:** responsive React UI with a Vite PWA manifest and platform-aware mobile layout.
 
+## Security safeguards
+
+- Zod schemas validate form data before database calls, including Indian mobile numbers, numeric limits, and required text lengths.
+- Shopkeeper sign-in and password-reset failures use configurable exponential backoff; public demand requests and Khata OTP requests have cooldowns.
+- Product photos are limited to JPEG, PNG, or WebP, capped at 2 MB, checked against their file signatures, and stored under random filenames.
+- Backend errors are reduced to safe messages in the interface. Detailed console logs are enabled only in development.
+
+These are client-side safeguards, not a replacement for server-side rate limiting or authorization. Keep Supabase Row Level Security enabled and never put a service-role key in the browser app.
+
 ## Tech stack
 
 [![React](https://img.shields.io/badge/React-19-149eca?logo=react&logoColor=white)](https://react.dev/)
