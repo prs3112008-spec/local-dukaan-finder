@@ -19,7 +19,7 @@ export default defineConfig({
         name: 'Local Dukaan Finder — Vadodara',
         short_name: 'Dukaan Finder',
         description:
-          'Live kirana inventory, handwritten slip OCR, Digital Khata, and 1-click WhatsApp ordering.',
+          'Find nearby kirana stock, scan a shopping list, manage a Digital Khata, and order on WhatsApp.',
         theme_color: '#4f46e5',
         background_color: '#f8fafc',
         display: 'standalone',

@@ -1,6 +1,33 @@
 import { useState, useEffect, useCallback } from 'react';
 import Tesseract from 'tesseract.js';
 import {
+  AlertTriangle,
+  Banknote,
+  BookOpen,
+  Camera,
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  HandCoins,
+  Home,
+  IndianRupee,
+  KeyRound,
+  MapPin,
+  MessageCircle,
+  Mic,
+  Navigation,
+  Package,
+  Phone,
+  Receipt,
+  Search,
+  ShieldCheck,
+  ShoppingBag,
+  Sparkles,
+  Star,
+  Store,
+  UserRoundPlus
+} from 'lucide-react';
+import {
   FUZZY_THRESHOLD,
   similarity,
   generateAutoAliases,
@@ -259,6 +286,7 @@ function App() {
       ? { [`customer-${pendingKhataOtp.customerId}`]: pendingKhataOtp.phone }
       : {}
   );
+  const [editingCustomerPhones, setEditingCustomerPhones] = useState({});
   const [transactionAmount, setTransactionAmount] = useState('');
   const [selectedCustomerId, setSelectedCustomerId] = useState('');
 
@@ -539,7 +567,7 @@ function App() {
   const handleAuthSubmit = async (e) => {
     e.preventDefault();
     if (!supabase) {
-      setAuthError('Supabase client is not configured.');
+      setAuthError('Online shopkeeper services are not configured.');
       return;
     }
     setAuthLoading(true);
@@ -576,7 +604,7 @@ function App() {
       return;
     }
     if (!supabase) {
-      setAuthError('Supabase connection is offline.');
+      setAuthError("You're offline. Reconnect and try again.");
       return;
     }
 
@@ -611,7 +639,7 @@ function App() {
       return;
     }
     if (!supabase) {
-      setPasswordUpdateError('Supabase connection is offline.');
+      setPasswordUpdateError("You're offline. Reconnect and try again.");
       return;
     }
 
@@ -626,9 +654,7 @@ function App() {
         return;
       }
 
-      setPasswordUpdateMessage(
-        '✓ New password saved! You can use this password to sign in anytime.'
-      );
+      setPasswordUpdateMessage('New password saved! You can use this password to sign in anytime.');
       setNewPasswordInput('');
       setConfirmNewPasswordInput('');
       window.history.replaceState({}, document.title, window.location.pathname);
@@ -815,7 +841,7 @@ function App() {
           return;
         }
         if (!data) {
-          alert('Could not send request: the database returned no saved request.');
+          alert('Nothing was saved. Please try again.');
           return;
         }
         setDemandRequests((prev) => [data, ...prev]);
@@ -827,7 +853,7 @@ function App() {
       }
 
       setDemandSubmittedBanner(
-        `✓ Requested ${payload.requested_qty} ${payload.unit} of "${payload.item_name}" (${
+        `Requested ${payload.requested_qty} ${payload.unit} of "${payload.item_name}" (${
           targetStore ? targetStore.name : resolvedArea
         }). Shopkeepers will see this on their Bulk-Stock Demand Board!`
       );
@@ -997,7 +1023,7 @@ function App() {
         `Hello ${store.name}, I found your shop on Local Dukaan Finder. Order ref: ${orderId
           .slice(0, 8)
           .toUpperCase()}. Please confirm these items:\n\n${selected
-          .map((item, idx) => `${idx + 1}. ${item.qty || 1} x ${item.name} (${item.unit}) - ₹${item.price} each`)
+          .map((item, idx) => `${idx + 1}. ${item.qty || 1} × ${item.name} (${item.unit}) - ₹${item.price} each`)
           .join('\n')}\n\nEstimated Total: ₹${selected.reduce(
           (sum, item) => sum + Number(item.price) * (Number(item.qty) || 1),
           0
@@ -1038,7 +1064,7 @@ function App() {
       `Area: ${activeStoreObj?.area || 'Vadodara'}`,
       '',
       ...restockLines.map(
-        ({ item, reorderQty }) => `${item.name} — ${reorderQty} ${item.unit || 'unit'}`
+        ({ item, reorderQty }) => `${item.name} — ${reorderQty} × ${item.unit || 'unit'}`
       )
     ].join('\n');
     const recipient = phoneDigits.length === 10 ? `91${phoneDigits}` : phoneDigits;
@@ -1221,7 +1247,7 @@ function App() {
       return;
     }
     if (newItemPhotoFile && (!dbConnected || !supabase || !session?.user?.id)) {
-      alert('Connect to the live store database before uploading a product photo.');
+      alert('Reconnect to your store before uploading a product photo.');
       return;
     }
 
@@ -1424,7 +1450,7 @@ function App() {
 
   const completeCustomerOrder = async (order) => {
     if (!supabase || !dbConnected) {
-      alert('The live store database is unavailable. Reconnect before confirming an order.');
+      alert('Your store is offline. Reconnect before confirming this order.');
       return;
     }
     setCompletingOrderIds((prev) => [...prev, order.id]);
@@ -1578,13 +1604,13 @@ function App() {
     if (supabase && !dbConnected) {
       setKhataOtpStatusFor(
         customerId,
-        'Reconnect to the live database before saving phone verification.',
+        'Reconnect to your store before saving phone verification.',
         'error'
       );
       return;
     }
 
-    let verificationStatus = '✓ Phone verified successfully.';
+    let verificationStatus = 'Phone verified successfully.';
     let verificationTone = 'success';
     if (customer && dbConnected && supabase) {
       let result;
@@ -1605,7 +1631,6 @@ function App() {
       }
 
       if (result.error && isMissingSupabaseColumnError(result.error, 'phone_verified')) {
-        const missingColumnError = result.error;
         try {
           result = await supabase
             .from('khata_customers')
@@ -1625,7 +1650,8 @@ function App() {
           );
           return;
         }
-        verificationStatus = `Phone saved for this session, but Supabase is missing phone_verified. ${missingColumnError.message}`;
+        verificationStatus =
+          'Phone saved for this session, but your store setup needs an update before verification can sync.';
         verificationTone = 'error';
       } else if (result.error || !result.data) {
         setKhataOtpStatusFor(
@@ -1735,7 +1761,7 @@ function App() {
     if (insertWarning) {
       setKhataOtpStatusFor(
         null,
-        `Customer added, but the database schema is missing columns. ${insertWarning}`,
+        'Customer added, but some details could not be synced. Update your store setup and try again.',
         'error'
       );
     } else {
@@ -2072,76 +2098,98 @@ function App() {
 
   return (
     <div
-      className={`min-h-screen bg-slate-50 font-sans text-slate-800 ${
-        deviceInfo.isMobile ? 'pb-24 md:pb-8' : ''
-      }`}
+      className="min-h-screen bg-slate-50 pb-24 font-sans text-slate-800 md:pb-28"
     >
-      <header className="bg-gradient-to-r from-indigo-600 via-purple-600 to-indigo-700 text-white py-10 px-4 text-center shadow-lg">
-        <button
-          type="button"
-          onClick={() => void fetchSupabaseData()}
-          title="Tap to reconnect to live Supabase database"
-          className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold bg-white/15 hover:bg-white/25 text-white transition"
-        >
-          <span
-            className={`w-2 h-2 rounded-full ${
-              dbLoading
-                ? 'bg-amber-300 animate-pulse'
-                : dbConnected
-                ? 'bg-emerald-400'
-                : 'bg-rose-400'
-            }`}
-          />
-          {dbLoading
-            ? 'Connecting to Cloud Database...'
-            : dbConnected
-            ? realtimeLive
-              ? 'Live Supabase Realtime WebSockets Active'
-              : 'Live Supabase PostgreSQL Sync Active'
-            : 'Local Offline Mode (Tap to Retry)'}
-        </button>
-        <div className="inline-flex items-center px-2.5 py-1 ml-2 rounded-full bg-white/10 text-[11px] font-medium text-indigo-100">
-          {deviceInfo.label}
-        </div>
-
-        <h1 className="text-4xl font-extrabold tracking-tight drop-shadow-md">
-          🏪 Local Dukaan Finder
-        </h1>
-        <p className="text-indigo-100 mt-2 text-lg max-w-2xl mx-auto">
-          Check live kirana stock across Vadodara, scan handwritten grocery slips, and order directly on WhatsApp.
-        </p>
-
-        <div className="mt-7 flex flex-wrap justify-center gap-3">
+      {view === 'home' ? (
+        <header className="bg-gradient-to-r from-indigo-600 via-purple-600 to-indigo-700 text-white py-10 px-4 text-center shadow-lg">
           <button
-            onClick={() => setView('customer')}
-            className={`px-6 py-3 font-bold shadow-md ${platformButtonClass} ${
-              view === 'customer'
-                ? 'bg-white text-indigo-700 ring-4 ring-indigo-300'
-                : 'bg-indigo-500 hover:bg-indigo-400 text-white'
-            }`}
+            type="button"
+            onClick={() => void fetchSupabaseData()}
+            title="Tap to reconnect"
+            className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold bg-white/15 hover:bg-white/25 text-white transition"
           >
-            🔍 Find Items Nearby
+            <span
+              className={`w-2 h-2 rounded-full ${
+                dbLoading
+                  ? 'bg-amber-300 animate-pulse'
+                  : dbConnected
+                  ? 'bg-emerald-400'
+                  : 'bg-rose-400'
+              }`}
+            />
+            {dbLoading
+              ? 'Connecting...'
+              : dbConnected
+              ? realtimeLive
+                ? 'Live Stock Updates'
+                : 'Stock Updates Available'
+              : 'Offline — tap to retry'}
           </button>
-          <button
-            onClick={() => setView('shopkeeper')}
-            className={`px-6 py-3 font-bold shadow-md ${platformButtonClass} ${
-              view === 'shopkeeper'
-                ? 'bg-white text-emerald-700 ring-4 ring-emerald-300'
-                : 'bg-emerald-600 hover:bg-emerald-500 text-white'
-            }`}
-          >
-            👨‍💼 Shopkeeper Dashboard
-          </button>
-          {view !== 'home' && (
+
+          <h1 className="mt-3 flex items-center justify-center gap-2 text-4xl font-extrabold tracking-tight drop-shadow-md">
+            <Store className="h-8 w-8" aria-hidden="true" />
+            Local Dukaan Finder
+          </h1>
+          <p className="text-indigo-100 mt-2 text-lg max-w-2xl mx-auto">
+            Find everyday essentials at nearby kirana stores, check availability, and order directly on WhatsApp.
+          </p>
+
+          <div className="mt-7 flex flex-wrap justify-center gap-3">
             <button
-              onClick={() => setView('home')}
-              className={`px-5 py-3 font-bold bg-slate-900 hover:bg-slate-800 text-white shadow-md ${platformButtonClass}`}
+              onClick={() => setView('customer')}
+              className={`inline-flex items-center gap-2 px-6 py-3 font-bold shadow-md ${platformButtonClass} ${
+                view === 'customer'
+                  ? 'bg-white text-indigo-700 ring-4 ring-indigo-300'
+                  : 'bg-indigo-500 hover:bg-indigo-400 text-white'
+              }`}
             >
-              🏠 Home
+              <Search className="h-5 w-5" aria-hidden="true" />
+              Find Items Nearby
             </button>
-          )}
-        </div>
-      </header>
+            <button
+              onClick={() => setView('shopkeeper')}
+              className={`inline-flex items-center gap-2 px-6 py-3 font-bold shadow-md ${platformButtonClass} ${
+                view === 'shopkeeper'
+                  ? 'bg-white text-emerald-700 ring-4 ring-emerald-300'
+                  : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+              }`}
+            >
+              <Store className="h-5 w-5" aria-hidden="true" />
+              Shopkeeper Login
+            </button>
+          </div>
+        </header>
+      ) : (
+        <header className="flex items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-3 shadow-sm">
+          <h1 className="flex items-center gap-2 text-lg font-extrabold text-slate-900">
+            <Store className="h-5 w-5 text-indigo-600" aria-hidden="true" />
+            Local Dukaan Finder
+          </h1>
+          <button
+            type="button"
+            onClick={() => void fetchSupabaseData()}
+            title="Tap to reconnect"
+            className="inline-flex shrink-0 items-center gap-2 rounded-full bg-slate-50 px-3 py-1.5 text-[11px] font-semibold text-slate-600 hover:bg-slate-100"
+          >
+            <span
+              className={`h-2 w-2 rounded-full ${
+                dbLoading
+                  ? 'bg-amber-400 animate-pulse'
+                  : dbConnected
+                  ? 'bg-emerald-500'
+                  : 'bg-rose-500'
+              }`}
+            />
+            {dbLoading
+              ? 'Connecting...'
+              : dbConnected
+              ? realtimeLive
+                ? 'Live Stock Updates'
+                : 'Stock Updates Available'
+              : 'Offline — tap to retry'}
+          </button>
+        </header>
+      )}
 
       <main className="max-w-5xl mx-auto p-6 mt-4">
         {view === 'home' && (
@@ -2157,7 +2205,7 @@ function App() {
               <div className="mt-6 flex flex-col sm:flex-row gap-2 max-w-xl mx-auto">
                 <input
                   type="text"
-                  placeholder="Try searching 'milk', 'rice', 'paneer', 'atta'..."
+                  placeholder="Search milk, rice, paneer..."
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   onKeyDown={(e) => e.key === 'Enter' && setView('customer')}
@@ -2165,8 +2213,9 @@ function App() {
                 />
                 <button
                   onClick={() => setView('customer')}
-                  className={`px-6 py-3.5 bg-indigo-600 hover:bg-indigo-500 text-white font-bold shadow ${platformButtonClass}`}
+                  className={`inline-flex items-center justify-center gap-2 px-6 py-3.5 bg-indigo-600 hover:bg-indigo-500 text-white font-bold shadow ${platformButtonClass}`}
                 >
+                  <Search className="h-4 w-4" aria-hidden="true" />
                   Search Stock
                 </button>
               </div>
@@ -2174,27 +2223,31 @@ function App() {
 
             <div className="grid md:grid-cols-3 gap-5">
               <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
-                <div className="text-3xl mb-2">📸</div>
-                <h3 className="font-bold text-lg text-slate-900">Handwritten Slip OCR</h3>
+                <Camera className="mb-2 h-6 w-6 text-indigo-600" aria-hidden="true" />
+                <h3 className="font-bold text-lg text-slate-900">Shop from Your List</h3>
                 <p className="text-sm text-slate-500 mt-1">
-                  Upload a photo of your paper grocery list—browser OCR extracts items and auto-corrects spelling typos.
+                  Take a photo of your grocery list and quickly match the items with nearby store catalogs.
                 </p>
               </div>
               <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
-                <div className="text-3xl mb-2">💬</div>
-                <h3 className="font-bold text-lg text-slate-900">1-Click WhatsApp Basket</h3>
+                <MessageCircle className="mb-2 h-6 w-6 text-emerald-600" aria-hidden="true" />
+                <h3 className="font-bold text-lg text-slate-900">Order on WhatsApp</h3>
                 <p className="text-sm text-slate-500 mt-1">
                   Tap items on any store card to build a mini basket and send an itemized order directly to the shopkeeper.
                 </p>
               </div>
               <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
-                <div className="text-3xl mb-2">🔐</div>
-                <h3 className="font-bold text-lg text-slate-900">RLS-Protected Cloud</h3>
+                <ShieldCheck className="mb-2 h-6 w-6 text-amber-600" aria-hidden="true" />
+                <h3 className="font-bold text-lg text-slate-900">Private, Owner-Only Khata</h3>
                 <p className="text-sm text-slate-500 mt-1">
-                  Authenticated shopkeeper accounts with PostgreSQL Row Level Security lock inventory and Digital Khata to each owner.
+                  Shopkeepers manage their own inventory and customer credit ledger through a private account.
                 </p>
               </div>
             </div>
+            <p className="flex items-center justify-center gap-2 text-sm font-semibold text-slate-500">
+              <ShoppingBag className="h-4 w-4 text-indigo-600" aria-hidden="true" />
+              Instant Neighborhood Sync keeps nearby stock information current.
+            </p>
           </div>
         )}
 
@@ -2203,15 +2256,18 @@ function App() {
             <div className={`${platformSurfaceClass} p-6`}>
               <div className="md:flex justify-between items-center border-b pb-4">
                 <div>
-                  <h3 className="text-2xl font-bold text-indigo-700">🔎 Smart Inventory Search</h3>
+                  <h3 className="text-2xl font-bold text-indigo-700">Find Items Nearby</h3>
                   <p className="text-slate-400 text-xs mt-0.5">
-                    Fuzzy typo-tolerant search • Real GPS distance • Tap items to build a WhatsApp order
+                    Find items even with spelling variations • Sort by distance • Order on WhatsApp
                   </p>
                 </div>
 
                 <div className="mt-4 md:mt-0 bg-indigo-50 border border-indigo-200 p-3 rounded-xl flex flex-wrap items-center gap-2">
                   <label className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold px-3 py-2 rounded-lg cursor-pointer shadow-sm">
-                    📷 Scan Slip
+                    <span className="inline-flex items-center gap-1.5">
+                      <Camera className="h-4 w-4" aria-hidden="true" />
+                      Scan Slip
+                    </span>
                     <input type="file" accept="image/*" onChange={handleImageUpload} className="hidden" />
                   </label>
                   <div className="flex flex-col items-start gap-1">
@@ -2221,7 +2277,10 @@ function App() {
                         onClick={() => startVoiceRecognition('customer')}
                         className="bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold px-3 py-2 rounded-lg shadow-sm"
                       >
-                        🎙️ {isListening ? 'Listening...' : 'Voice'}
+                        <span className="inline-flex items-center gap-1.5">
+                          <Mic className="h-4 w-4" aria-hidden="true" />
+                          {isListening ? 'Listening...' : 'Voice'}
+                        </span>
                       </button>
                       <div
                         role="group"
@@ -2262,7 +2321,10 @@ function App() {
                     onClick={detectLocation}
                     className="bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold px-3 py-2 rounded-lg shadow-sm"
                   >
-                    📍 {gpsLoading ? 'Locating...' : userCoords ? 'GPS Active' : 'Sort by GPS'}
+                    <span className="inline-flex items-center gap-1.5">
+                      <MapPin className="h-4 w-4" aria-hidden="true" />
+                      {gpsLoading ? 'Locating...' : userCoords ? 'Location Set' : 'Sort by Distance'}
+                    </span>
                   </button>
                   <button
                     type="button"
@@ -2276,7 +2338,7 @@ function App() {
 
               <input
                 type="text"
-                placeholder="Type items e.g. 'milk, bread, sugar' or 'paneer'..."
+                placeholder="Search milk, rice, paneer..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 className="w-full p-4 mt-4 border-2 border-indigo-500 rounded-xl text-lg focus:outline-none focus:ring-4 focus:ring-indigo-100"
@@ -2286,7 +2348,10 @@ function App() {
                 <div className="mt-3 bg-indigo-50/70 border border-indigo-100 rounded-xl p-3">
                   <div className="flex items-center justify-between mb-2">
                     <span className="text-[11px] font-extrabold uppercase tracking-wide text-indigo-700">
-                      ✨ Visual Match Suggestions (Tap to pick exact item)
+                      <span className="inline-flex items-center gap-1.5">
+                        <Sparkles className="h-4 w-4" aria-hidden="true" />
+                        Matching Items (Tap to select)
+                      </span>
                     </span>
                     <span className="text-[11px] text-slate-400">
                       Matches typos, Hindi & Gujarati names
@@ -2352,7 +2417,7 @@ function App() {
 
               {ocrLoading && (
                 <p className="mt-3 text-xs text-indigo-600 font-semibold animate-pulse">
-                  🤖 Reading handwritten slip via Tesseract OCR...
+                  Reading your handwritten list...
                 </p>
               )}
 
@@ -2404,9 +2469,14 @@ function App() {
                       }}
                       className="bg-slate-200 text-slate-700 text-xs font-bold px-3 py-1.5 rounded-lg"
                     >
-                      Clear OCR
+                      Clear List Photo
                     </button>
-                    {ocrConfirmed && <span className="text-xs text-emerald-700 font-semibold">✓ Applied</span>}
+                    {ocrConfirmed && (
+                      <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700">
+                        <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                        Applied
+                      </span>
+                    )}
                   </div>
                 </div>
               )}
@@ -2441,10 +2511,17 @@ function App() {
                           <div>
                             <div className="flex items-center gap-2">
                               <h5 className="text-lg font-bold text-slate-900">{store.name}</h5>
-                              <span className="text-xs font-bold text-amber-600">⭐ {store.rating}</span>
+                              <span className="inline-flex shrink-0 whitespace-nowrap items-center gap-1 rounded-full bg-amber-50 px-2 py-1 text-xs font-bold text-amber-700">
+                                <Star
+                                  className="h-4 w-4 fill-amber-500 text-amber-500"
+                                  aria-hidden="true"
+                                />
+                                {store.rating}
+                              </span>
                             </div>
                             <p className="text-slate-400 text-xs font-medium mt-0.5">
-                              📍 {store.address}
+                              <MapPin className="mr-1 inline h-4 w-4" aria-hidden="true" />
+                              {store.address}
                             </p>
                           </div>
                           <span className="bg-indigo-50 text-indigo-700 text-xs font-extrabold px-2.5 py-1 rounded-full shrink-0">
@@ -2453,22 +2530,26 @@ function App() {
                         </div>
 
                         <div className="mt-4 border-t pt-3">
-                          <div className="flex justify-between items-center mb-2">
-                            <span className="text-xs text-slate-400 uppercase font-bold">
-                              Tap items to add to WhatsApp order:
-                            </span>
-                            {storeCart.length > 0 && (
-                              <span className="text-xs font-bold text-emerald-700">
-                                {storeCart.reduce((sum, item) => sum + (Number(item.qty) || 1), 0)} items
-                                (₹{basketTotal})
-                              </span>
-                            )}
-                          </div>
+                          {store.items.length === 0 ? (
+                            <p className="py-2 text-sm text-slate-400">No items listed yet</p>
+                          ) : (
+                            <>
+                              <div className="mb-2 flex items-center justify-between">
+                                <span className="text-xs text-slate-400 uppercase font-bold">
+                                  Tap items to add to WhatsApp order:
+                                </span>
+                                {storeCart.length > 0 && (
+                                  <span className="text-xs font-bold text-emerald-700">
+                                    {storeCart.reduce((sum, item) => sum + (Number(item.qty) || 1), 0)} items
+                                    (₹{basketTotal})
+                                  </span>
+                                )}
+                              </div>
 
-                          <div className="flex flex-wrap gap-1.5">
-                            {store.items
-                              .filter((item) => !inStockOnly || item.status !== 'out_of_stock')
-                              .map((item, i) => {
+                              <div className="flex flex-wrap gap-1.5">
+                                {store.items
+                                  .filter((item) => !inStockOnly || item.status !== 'out_of_stock')
+                                  .map((item, i) => {
                                 const isMatched =
                                   queryTokens.length > 0 &&
                                   queryTokens.some((t) =>
@@ -2478,8 +2559,8 @@ function App() {
                                 const isOut =
                                   item.status === 'out_of_stock' || getStockQuantity(item) <= 0;
 
-                                return (
-                                  <button
+                                  return (
+                                    <button
                                     key={item.id || i}
                                     type="button"
                                     disabled={isOut}
@@ -2499,10 +2580,12 @@ function App() {
                                     {item.status === 'low_stock' && !isSelected && (
                                       <span className="w-1.5 h-1.5 rounded-full bg-amber-500" title="Low Stock" />
                                     )}
-                                  </button>
-                                );
-                              })}
-                          </div>
+                                    </button>
+                                  );
+                                  })}
+                              </div>
+                            </>
+                          )}
                           {storeCart.length > 0 && (
                             <div className="mt-2 space-y-1.5">
                               {storeCart.map((item) => (
@@ -2545,24 +2628,33 @@ function App() {
                           disabled={submittingOrderStoreId === store.id}
                           className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-bold py-2.5 rounded-xl text-xs transition-all shadow-sm"
                         >
-                          💬 {submittingOrderStoreId === store.id
-                            ? 'Submitting...'
-                            : storeCart.length > 0
-                            ? `Order (${storeCart.length} • ₹${basketTotal})`
-                            : 'Ask on WhatsApp'}
+                          <span className="inline-flex items-center gap-1.5">
+                            <MessageCircle className="h-4 w-4" aria-hidden="true" />
+                            {submittingOrderStoreId === store.id
+                              ? 'Submitting...'
+                              : storeCart.length > 0
+                              ? `Order (${storeCart.length} • ₹${basketTotal})`
+                              : 'Ask on WhatsApp'}
+                          </span>
                         </button>
                         <button
                           type="button"
                           onClick={() => openRequestForStore(store, searchQuery)}
                           className="px-3 py-2 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-bold transition"
                         >
-                          🙋 Request Item
+                          <span className="inline-flex items-center gap-1.5">
+                            <Package className="h-4 w-4" aria-hidden="true" />
+                            Request Item
+                          </span>
                         </button>
                         <button
                           onClick={() => openGoogleMaps(store.lat, store.lng)}
                           className="bg-sky-600 hover:bg-sky-500 text-white font-bold py-2.5 rounded-xl text-xs transition-all shadow-sm"
                         >
-                          📍 Directions
+                          <span className="inline-flex items-center gap-1.5">
+                            <Navigation className="h-4 w-4" aria-hidden="true" />
+                            Directions
+                          </span>
                         </button>
                       </div>
                     </div>
@@ -2578,7 +2670,7 @@ function App() {
             <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
               <div>
                 <h3 className="text-sm font-extrabold text-amber-950">
-                  🙋 Can’t find an item or need bulk quantity? Request it for Vadodara shopkeepers
+                  Can’t find an item or need a larger quantity? Let nearby shopkeepers know
                 </h3>
                 <p className="text-xs text-amber-800">
                   {demandTargetStoreId
@@ -2602,7 +2694,7 @@ function App() {
 
             <form
               onSubmit={handleSubmitDemandRequest}
-              className="grid grid-cols-1 sm:grid-cols-12 gap-2 mt-3"
+              className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-12"
             >
               <input
                 type="text"
@@ -2612,22 +2704,26 @@ function App() {
                 onChange={(e) => setDemandItemName(e.target.value)}
                 className="sm:col-span-5 p-2.5 text-sm border border-amber-300 rounded-xl bg-white outline-none focus:border-amber-500"
               />
-              <input
-                type="number"
-                min={1}
-                max={500}
-                value={demandQty}
-                onChange={(e) => setDemandQty(e.target.value)}
-                placeholder="Qty"
-                className="sm:col-span-2 p-2.5 text-sm border border-amber-300 rounded-xl bg-white outline-none"
-              />
-              <input
-                type="text"
-                value={demandUnit}
-                onChange={(e) => setDemandUnit(e.target.value)}
-                placeholder="Unit (kg / pack)"
-                className="sm:col-span-2 p-2.5 text-sm border border-amber-300 rounded-xl bg-white outline-none"
-              />
+              <label className="flex flex-col gap-1 text-xs font-semibold text-amber-900 sm:col-span-2">
+                Need Qty
+                <input
+                  type="number"
+                  min={1}
+                  max={500}
+                  value={demandQty}
+                  onChange={(e) => setDemandQty(e.target.value)}
+                  className="w-full p-2.5 text-sm border border-amber-300 rounded-xl bg-white outline-none"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-xs font-semibold text-amber-900 sm:col-span-2">
+                Unit
+                <input
+                  type="text"
+                  value={demandUnit}
+                  onChange={(e) => setDemandUnit(e.target.value)}
+                  className="w-full p-2.5 text-sm font-normal text-slate-900 border border-amber-300 rounded-xl bg-white outline-none"
+                />
+              </label>
               <select
                 value={demandFrequency}
                 onChange={(e) => setDemandFrequency(e.target.value)}
@@ -2641,7 +2737,10 @@ function App() {
                 disabled={submittingDemand}
                 className="sm:col-span-12 py-2.5 px-4 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-sm font-bold transition disabled:opacity-60"
               >
-                {submittingDemand ? 'Sending Request...' : '📣 Send Demand Request to Shopkeepers'}
+                <span className="inline-flex items-center gap-1.5">
+                  <MessageCircle className="h-4 w-4" aria-hidden="true" />
+                  {submittingDemand ? 'Sending Request...' : 'Send Request to Shopkeepers'}
+                </span>
               </button>
             </form>
 
@@ -2659,7 +2758,7 @@ function App() {
         {view === 'shopkeeper' && isPasswordRecovery && (
           <div className="max-w-md mx-auto bg-white border border-indigo-200 rounded-2xl shadow-lg p-6 mt-6">
             <div className="text-center mb-5">
-              <div className="text-3xl mb-2">🔐</div>
+              <ShieldCheck className="mx-auto mb-2 h-7 w-7 text-indigo-600" aria-hidden="true" />
               <h2 className="text-xl font-extrabold text-slate-900">Set Your New Password</h2>
               <p className="text-xs text-slate-500 mt-1">
                 Create a permanent password for{' '}
@@ -2690,7 +2789,11 @@ function App() {
                     aria-label={showNewPassword ? 'Hide new password' : 'Show new password'}
                     className="absolute inset-y-0 right-0 px-3 flex items-center text-slate-500 hover:text-slate-800"
                   >
-                    {showNewPassword ? '🙈' : '👁️'}
+                    {showNewPassword ? (
+                      <EyeOff className="h-5 w-5" aria-hidden="true" />
+                    ) : (
+                      <Eye className="h-5 w-5" aria-hidden="true" />
+                    )}
                   </button>
                 </div>
               </div>
@@ -2745,7 +2848,7 @@ function App() {
         {view === 'shopkeeper' && !session && !isPasswordRecovery && (
           <div className={`max-w-md mx-auto ${platformSurfaceClass} p-8 shadow-lg mt-4`}>
             <div className="text-center mb-6">
-              <div className="text-3xl mb-2">🔐</div>
+              <ShieldCheck className="mx-auto mb-2 h-7 w-7 text-indigo-600" aria-hidden="true" />
               <h3 className="text-2xl font-extrabold text-slate-900">
                 {authMode === 'login' ? 'Shopkeeper Login' : 'Register Shopkeeper Account'}
               </h3>
@@ -2814,47 +2917,16 @@ function App() {
                     className="absolute inset-y-0 right-0 px-3 flex items-center text-slate-500 hover:text-slate-800"
                   >
                     {showPassword ? (
-                      <svg
-                        xmlns="http://www.w3.org/2000/svg"
-                        className="w-5 h-5"
-                        fill="none"
-                        viewBox="0 0 24 24"
-                        stroke="currentColor"
-                        strokeWidth={2}
-                      >
-                        <path
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          d="M13.875 18.825A10.05 10.05 0 0112 19c-4.478 0-8.268-2.943-9.543-7a9.97 9.97 0 011.563-3.029m5.858.908a3 3 0 114.243 4.243M9.878 9.878l4.242 4.242M9.88 9.88l-3.29-3.29m7.532 7.532l3.29 3.29M3 3l18 18"
-                        />
-                      </svg>
+                      <EyeOff className="h-5 w-5" aria-hidden="true" />
                     ) : (
-                      <svg
-                        xmlns="http://www.w3.org/2000/svg"
-                        className="w-5 h-5"
-                        fill="none"
-                        viewBox="0 0 24 24"
-                        stroke="currentColor"
-                        strokeWidth={2}
-                      >
-                        <path
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"
-                        />
-                        <path
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"
-                        />
-                      </svg>
+                      <Eye className="h-5 w-5" aria-hidden="true" />
                     )}
                   </button>
                 </div>
 
                 {resetEmailSent && (
                   <p className="mt-2 text-xs font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg p-2.5">
-                    ✓ Password reset link sent to <strong>{authEmail}</strong>. Check your inbox
+                    Password reset link sent to <strong>{authEmail}</strong>. Check your inbox
                     (and spam folder).
                   </p>
                 )}
@@ -2895,7 +2967,10 @@ function App() {
           <div className="max-w-lg mx-auto bg-white rounded-2xl p-8 border border-slate-200 shadow-lg mt-4">
             <div className="flex justify-between items-center mb-4">
               <div>
-                <h3 className="text-xl font-extrabold text-slate-900">🏪 Register Your Dukaan</h3>
+                <h3 className="flex items-center gap-2 text-xl font-extrabold text-slate-900">
+                  <Store className="h-5 w-5 text-indigo-600" aria-hidden="true" />
+                  Register Your Dukaan
+                </h3>
                 <p className="text-xs text-slate-500">Signed in as {session.user.email}</p>
               </div>
               <button
@@ -3003,7 +3078,10 @@ function App() {
                   }}
                   className="px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs font-bold"
                 >
-                  🔑 Change Password
+                  <span className="inline-flex items-center gap-1.5">
+                    <KeyRound className="h-4 w-4" aria-hidden="true" />
+                    Change Password
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -3028,7 +3106,7 @@ function App() {
               </div>
               <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm text-center">
                 <div className="text-2xl font-extrabold text-purple-600">
-                  ⭐ {ownedStore?.rating || '5.0'}
+                  {ownedStore?.rating || '5.0'}
                 </div>
                 <div className="text-xs text-slate-400 font-bold uppercase">Store Rating</div>
               </div>
@@ -3042,7 +3120,8 @@ function App() {
               <div className="flex justify-between items-center">
                 <div>
                   <h3 className="text-xl font-bold text-slate-900">
-                    📦 Live Inventory Desk ({activeStoreName})
+                    <Package className="mr-1 inline h-5 w-5" aria-hidden="true" />
+                    Live Inventory ({activeStoreName})
                   </h3>
                   <p className="text-xs text-slate-400">
                     Adjust exact quantities; stock badges update automatically.
@@ -3053,7 +3132,10 @@ function App() {
                   onClick={() => startVoiceRecognition('shopkeeper')}
                   className="bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold px-3 py-2 rounded-lg"
                 >
-                  🎙️ {isListening ? 'Listening...' : 'Speak Item'}
+                  <span className="inline-flex items-center gap-1.5">
+                    <Mic className="h-4 w-4" aria-hidden="true" />
+                    {isListening ? 'Listening...' : 'Speak Item'}
+                  </span>
                 </button>
               </div>
 
@@ -3061,10 +3143,14 @@ function App() {
                 <div className="mt-4 rounded-2xl border border-rose-200 bg-rose-50 p-5 shadow-sm">
                   <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                     <h3 className="text-lg font-extrabold text-rose-800">
-                      🚨 Low-Stock Reorder Alert
+                      <span className="inline-flex items-center gap-1.5">
+                        <AlertTriangle className="h-5 w-5" aria-hidden="true" />
+                        Low-Stock Reorder Alert
+                      </span>
                     </h3>
                     <span className="rounded-full bg-white px-2.5 py-1 text-xs font-bold text-rose-700">
-                      {lowStockItems.length} item{lowStockItems.length === 1 ? '' : 's'} need restock
+                      {lowStockItems.length}{' '}
+                      {lowStockItems.length === 1 ? 'item needs' : 'items need'} restock
                     </span>
                   </div>
                   <div className="mb-4 grid gap-2 sm:grid-cols-2">
@@ -3078,11 +3164,11 @@ function App() {
                           <div>
                             <div className="text-sm font-bold text-slate-800">{item.name}</div>
                             <div className="text-xs text-slate-500">
-                              Current: {Number(item.stock_qty) || 0} {item.unit || 'unit'}
+                              Current: {Number(item.stock_qty) || 0} × {item.unit || 'unit'}
                             </div>
                           </div>
-                          <label className="flex items-center gap-2 text-xs font-semibold text-slate-600">
-                            Reorder
+                          <label className="flex flex-col gap-1 text-[11px] font-semibold text-slate-600">
+                            Qty
                             <input
                               type="number"
                               min="1"
@@ -3102,21 +3188,27 @@ function App() {
                       );
                     })}
                   </div>
-                  <div className="flex flex-col gap-2 sm:flex-row">
-                    <input
-                      type="tel"
-                      aria-label="Wholesaler WhatsApp phone"
-                      placeholder="Wholesaler WhatsApp phone (optional)"
-                      value={wholesalerPhone}
-                      onChange={(event) => setWholesalerPhone(event.target.value)}
-                      className="min-w-0 flex-1 rounded-xl border border-rose-200 bg-white p-2.5 text-sm outline-none focus:border-rose-400"
-                    />
+                  <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+                    <label className="flex min-w-0 flex-1 flex-col gap-1 text-[11px] font-semibold text-rose-800">
+                      Distributor WhatsApp
+                      <input
+                        type="tel"
+                        aria-label="Distributor WhatsApp"
+                        placeholder="Phone number (optional)"
+                        value={wholesalerPhone}
+                        onChange={(event) => setWholesalerPhone(event.target.value)}
+                        className="w-full rounded-xl border border-rose-200 bg-white p-2.5 text-sm font-normal text-slate-900 outline-none focus:border-rose-400"
+                      />
+                    </label>
                     <button
                       type="button"
                       onClick={sendWholesaleRestock}
                       className="rounded-xl bg-rose-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-rose-500"
                     >
-                      📲 Send Wholesale Restock on WhatsApp
+                      <span className="inline-flex items-center gap-1.5">
+                        <MessageCircle className="h-4 w-4" aria-hidden="true" />
+                        Send Restock Request
+                      </span>
                     </button>
                   </div>
                 </div>
@@ -3138,24 +3230,28 @@ function App() {
                     onChange={(e) => setNewItemPrice(e.target.value)}
                     className="p-2.5 border rounded-xl focus:border-emerald-500 outline-none"
                   />
-                  <input
-                    type="number"
-                    min="0"
-                    step="1"
-                    aria-label="Stock quantity"
-                    placeholder="Stock Qty"
-                    value={newItemStockQty}
-                    onChange={(e) => setNewItemStockQty(e.target.value)}
-                    className="p-2.5 border rounded-xl focus:border-emerald-500 outline-none"
-                  />
-                  <div className="flex gap-2">
+                  <label className="flex flex-col gap-1 text-[11px] font-semibold text-slate-600">
+                    Qty
                     <input
-                      type="text"
-                      placeholder="Unit (1kg)"
-                      value={newItemUnit}
-                      onChange={(e) => setNewItemUnit(e.target.value)}
-                      className="w-24 p-2.5 border rounded-xl focus:border-emerald-500 outline-none"
+                      type="number"
+                      min="0"
+                      step="1"
+                      aria-label="Stock quantity"
+                      value={newItemStockQty}
+                      onChange={(e) => setNewItemStockQty(e.target.value)}
+                      className="w-full p-2.5 text-sm font-normal text-slate-900 border rounded-xl focus:border-emerald-500 outline-none"
                     />
+                  </label>
+                  <div className="flex items-end gap-2">
+                    <label className="flex min-w-0 flex-1 flex-col gap-1 text-[11px] font-semibold text-slate-600">
+                      Unit
+                      <input
+                        type="text"
+                        value={newItemUnit}
+                        onChange={(e) => setNewItemUnit(e.target.value)}
+                        className="w-full p-2.5 text-sm font-normal text-slate-900 border rounded-xl focus:border-emerald-500 outline-none"
+                      />
+                    </label>
                     <button
                       type="submit"
                       disabled={uploadingItem}
@@ -3169,7 +3265,7 @@ function App() {
                 {shopkeeperAutoSuggestions.length > 0 && (
                   <div className="flex flex-wrap items-center gap-2 bg-slate-50 p-2.5 rounded-xl border border-slate-200">
                     <span className="text-[11px] font-bold text-slate-500">
-                      Existing catalog match:
+                      Similar catalog items:
                     </span>
                     {shopkeeperAutoSuggestions.map((mp) => (
                       <button
@@ -3201,10 +3297,16 @@ function App() {
                       className="w-10 h-10 rounded-lg object-cover border bg-white"
                     />
                     <span className="text-xs font-bold text-emerald-800">
-                      ✓ Photo & Hindi/Gujarati/Hinglish names already linked
+                      <span className="inline-flex items-center gap-1.5">
+                        <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                        Photo and Hindi/Gujarati/Hinglish names are already linked
+                      </span>
                     </span>
                     <label className="text-xs font-bold text-indigo-700 hover:underline cursor-pointer">
-                      📷 Replace Photo
+                      <span className="inline-flex items-center gap-1.5">
+                        <Camera className="h-4 w-4" aria-hidden="true" />
+                        Replace Photo
+                      </span>
                       <input
                         type="file"
                         accept="image/*"
@@ -3218,12 +3320,12 @@ function App() {
                 {newItemInput.trim().length >= 2 && !hasRealCatalogPhoto && (
                   <div className="flex flex-wrap items-center gap-3 bg-indigo-50/70 border border-indigo-200 p-3 rounded-xl">
                     <label className="bg-white border border-indigo-300 hover:border-indigo-500 text-indigo-700 text-xs font-bold px-3 py-2 rounded-lg cursor-pointer shadow-sm">
-                      📷{' '}
+                      <Camera className="mr-1 inline h-4 w-4" aria-hidden="true" />
                       {newItemPhotoFile
                         ? 'Change Photo'
                         : existingMasterMatch
                         ? 'Upload / Replace Photo'
-                        : 'Add 1 Photo (Auto-generates Hindi, Gujarati & Hinglish search tags)'}
+                        : 'Add a photo to help customers find this item by its Hindi, Gujarati, or Hinglish name'}
                       <input
                         type="file"
                         accept="image/*"
@@ -3266,7 +3368,7 @@ function App() {
                             −
                           </button>
                           <span className="min-w-16 text-center text-xs font-bold text-slate-700">
-                            {getStockQuantity(item)} {item.unit}
+                            {getStockQuantity(item)} × {item.unit || 'unit'}
                           </span>
                           <button
                             type="button"
@@ -3284,7 +3386,7 @@ function App() {
                         className="text-xs text-slate-400 hover:text-rose-600 px-1 font-bold"
                         title="Remove item"
                       >
-                        ✕
+                        ×
                       </button>
                     </div>
                   </div>
@@ -3296,7 +3398,7 @@ function App() {
               <div className="bg-white border border-amber-200 rounded-2xl p-5 shadow-sm">
                 <div className="mb-4">
                   <h3 className="text-lg font-extrabold text-slate-900">
-                    🛎️ Customer WhatsApp Orders
+                    Customer WhatsApp Orders
                   </h3>
                   <p className="text-xs text-slate-500">
                     Confirm completed orders here to deduct their quantities from inventory.
@@ -3347,7 +3449,7 @@ function App() {
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
                 <div>
                   <h3 className="text-lg font-extrabold text-slate-900">
-                    📊 Customer Demand & Bulk-Stock Analytics
+                    Neighborhood Demand Trends
                   </h3>
                   <p className="text-xs text-slate-500">
                     See what Vadodara customers are asking for right now so you can buy exact quantities in bulk.
@@ -3404,21 +3506,20 @@ function App() {
                         className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2"
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div>
+                          <div className="min-w-0 flex-1">
                             <span className="font-extrabold text-sm text-slate-900">
                               {row.itemName}
                             </span>
-                            <span className="ml-2 text-xs font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-full">
+                            <span className="ml-2 inline-flex whitespace-nowrap text-xs font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-full">
                               Total Demand: {row.totalQty} {row.unit}
                             </span>
-                            <span className="ml-2 text-xs text-slate-500">
-                              ({row.requestCount}{' '}
+                            <p className="mt-1 text-xs text-slate-500">
+                              {row.requestCount}{' '}
                               {row.requestCount === 1 ? 'customer' : 'customers'}
                               {row.weeklyCount > 0
                                 ? ` • ${row.weeklyCount} weekly recurring`
                                 : ''}
-                              )
-                            </span>
+                            </p>
                           </div>
 
                           <button
@@ -3426,7 +3527,10 @@ function App() {
                             onClick={() => void handleMarkDemandStocked(row.key)}
                             className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition"
                           >
-                            ✓ Mark Stocked
+                            <span className="inline-flex items-center gap-1.5">
+                              <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                              Mark Stocked
+                            </span>
                           </button>
                         </div>
 
@@ -3444,7 +3548,10 @@ function App() {
             </div>
 
             <div className="bg-gradient-to-br from-amber-50 to-orange-50 rounded-2xl p-6 border-2 border-amber-200 shadow-md">
-              <h3 className="text-xl font-bold text-amber-900">📖 Digital Khata Ledger</h3>
+              <h3 className="flex items-center gap-2 text-xl font-bold text-amber-900">
+                <BookOpen className="h-5 w-5" aria-hidden="true" />
+                Digital Khata Ledger
+              </h3>
 
               <div className="mt-3 flex flex-col gap-2 rounded-xl border border-amber-100 bg-white p-3 sm:flex-row sm:items-center">
                 <label
@@ -3464,7 +3571,10 @@ function App() {
               </div>
 
               <div className="mt-4 bg-white p-4 rounded-xl border border-amber-100">
-                <h4 className="text-xs font-bold text-slate-700 uppercase">➕ Add New Customer</h4>
+                <h4 className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700 uppercase">
+                  <UserRoundPlus className="h-4 w-4" aria-hidden="true" />
+                  Add New Customer
+                </h4>
                 <form onSubmit={handleAddCustomer} className="mt-2 grid grid-cols-1 md:grid-cols-2 gap-3">
                   <input
                     type="text"
@@ -3487,8 +3597,9 @@ function App() {
                         className="min-w-0 flex-1 px-3 py-2 border rounded-lg outline-none"
                       />
                       {newCustomerPhoneVerified && (
-                        <span className="self-center text-xs font-bold text-emerald-700">
-                          ✓ Verified
+                        <span className="inline-flex items-center gap-1 self-center text-xs font-bold text-emerald-700">
+                          <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                          Verified
                         </span>
                       )}
                     </div>
@@ -3496,9 +3607,10 @@ function App() {
                       <button
                         type="button"
                         onClick={() => handleSendKhataOtp(null, newCustomerPhone)}
-                        className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-700 hover:bg-emerald-100"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-700 hover:bg-emerald-100"
                       >
-                        📲 Send OTP via WhatsApp
+                        <MessageCircle className="h-4 w-4" aria-hidden="true" />
+                        Send OTP via WhatsApp
                       </button>
                       {pendingKhataOtp?.customerId == null && pendingKhataOtp && (
                         <>
@@ -3518,9 +3630,10 @@ function App() {
                           <button
                             type="button"
                             onClick={() => void handleVerifyKhataOtp(null, newCustomerPhone)}
-                            className="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-500"
+                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-500"
                           >
-                            ✓ Verify
+                            <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                            Verify
                           </button>
                         </>
                       )}
@@ -3554,7 +3667,10 @@ function App() {
               </div>
 
               <div className="mt-4 bg-white p-4 rounded-xl border border-amber-100">
-                <h4 className="text-xs font-bold text-slate-700 uppercase">💰 Record Udhaar / Cash Payment</h4>
+                <h4 className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700 uppercase">
+                  <IndianRupee className="h-4 w-4" aria-hidden="true" />
+                  Record Udhaar / Cash Payment
+                </h4>
                 <div className="mt-2 grid grid-cols-1 md:grid-cols-4 gap-3">
                   <select
                     value={selectedCustomerId}
@@ -3578,16 +3694,18 @@ function App() {
                   <button
                     type="button"
                     onClick={() => handleUpdateBalance('add')}
-                    className="px-4 py-2 bg-rose-500 text-white rounded-lg font-bold hover:bg-rose-600"
+                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-rose-500 text-white rounded-lg font-bold hover:bg-rose-600"
                   >
-                    + Give Udhaar
+                    <HandCoins className="h-4 w-4" aria-hidden="true" />
+                    Give Udhaar
                   </button>
                   <button
                     type="button"
                     onClick={() => handleUpdateBalance('subtract')}
-                    className="px-4 py-2 bg-emerald-600 text-white rounded-lg font-bold hover:bg-emerald-500"
+                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-emerald-600 text-white rounded-lg font-bold hover:bg-emerald-500"
                   >
-                    - Receive Cash
+                    <Banknote className="h-4 w-4" aria-hidden="true" />
+                    Receive Cash
                   </button>
                 </div>
               </div>
@@ -3599,117 +3717,145 @@ function App() {
                   const hasPendingOtp =
                     pendingKhataOtp &&
                     String(pendingKhataOtp.customerId) === String(cust.id);
+                  const isPhoneEditorOpen = Boolean(
+                    editingCustomerPhones[otpKey] || hasPendingOtp
+                  );
                   return (
                     <div
                       key={cust.id}
-                      className="bg-white p-3.5 rounded-xl border border-slate-200 flex flex-wrap justify-between items-center gap-3"
+                      className="bg-white p-3.5 rounded-xl border border-slate-200 flex flex-col gap-3"
                     >
-                      <div className="min-w-0 flex-1">
-                        <p className="font-bold text-slate-800">{cust.name}</p>
-                        <p className="text-xs text-slate-400">
-                          📞 {cust.phone || 'No phone saved'}{' '}
-                          {cust.phone_verified && (
-                            <span className="font-bold text-emerald-700">✓ Verified</span>
-                          )}
-                        </p>
-                        {!cust.phone_verified && (
-                          <div className="mt-2 grid gap-2">
-                            <div className="flex flex-col gap-2 sm:flex-row">
-                              <input
-                                type="tel"
-                                inputMode="numeric"
-                                aria-label={`10-digit mobile for ${cust.name}`}
-                                placeholder="10-digit mobile"
-                                value={phoneDraft}
-                                onChange={(event) =>
-                                  handleKhataPhoneChange(cust.id, event.target.value, (phone) =>
-                                    setCustomerPhoneDrafts((previous) => ({
-                                      ...previous,
-                                      [otpKey]: phone
-                                    }))
-                                  )
-                                }
-                                className="w-full max-w-xs rounded-lg border px-3 py-2 text-sm outline-none"
-                              />
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <p className="font-bold text-slate-800">{cust.name}</p>
+                          <p className="mt-0.5 flex flex-wrap items-center gap-1 text-xs text-slate-500">
+                            <Phone className="h-4 w-4 shrink-0" aria-hidden="true" />
+                            {(cust.phone_verified || !isPhoneEditorOpen) &&
+                              (cust.phone
+                                ? `+91 ${normalizeKhataPhone(cust.phone)}`
+                                : 'No phone saved')}
+                            {cust.phone_verified && (
+                              <span className="inline-flex items-center gap-1 font-bold text-emerald-700">
+                                <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                                Verified
+                              </span>
+                            )}
+                            {!cust.phone_verified && !hasPendingOtp && (
                               <button
                                 type="button"
-                                onClick={() => handleSendKhataOtp(cust.id, phoneDraft)}
-                                className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-700 hover:bg-emerald-100"
+                                onClick={() =>
+                                  setEditingCustomerPhones((previous) => ({
+                                    ...previous,
+                                    [otpKey]: !isPhoneEditorOpen
+                                  }))
+                                }
+                                className="ml-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-semibold text-indigo-700 hover:bg-indigo-100"
                               >
-                                📲 Send OTP via WhatsApp
+                                {isPhoneEditorOpen ? 'Close' : 'Verify / Edit'}
                               </button>
-                            </div>
-                            {hasPendingOtp && (
-                              <>
-                                <div className="flex flex-wrap gap-2">
-                                  <input
-                                    type="text"
-                                    inputMode="numeric"
-                                    autoComplete="one-time-code"
-                                    maxLength={4}
-                                    aria-label="Enter Customer OTP"
-                                    placeholder="Enter Customer OTP"
-                                    value={khataOtpInput}
-                                    onChange={(event) =>
-                                      setKhataOtpInput(
-                                        event.target.value.replace(/\D/g, '').slice(0, 4)
-                                      )
-                                    }
-                                    className="w-40 rounded-lg border px-3 py-2 text-sm outline-none"
-                                  />
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      void handleVerifyKhataOtp(cust.id, phoneDraft, cust)
-                                    }
-                                    className="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-500"
-                                  >
-                                    ✓ Verify
-                                  </button>
-                                </div>
-                                <p className="text-xs text-slate-500">
-                                  Send the prefilled WhatsApp message, then ask the customer to read the code. The OTP expires in 5 minutes.
-                                </p>
-                              </>
                             )}
-                          </div>
-                        )}
-                        {khataOtpStatus.customerId === String(cust.id) &&
-                          khataOtpStatus.message && (
-                            <p
-                              role="status"
-                              aria-live="polite"
-                              className={`mt-2 rounded-lg px-3 py-2 text-xs ${
-                                khataOtpStatus.tone === 'error'
-                                  ? 'bg-rose-50 text-rose-700'
-                                  : 'bg-emerald-50 text-emerald-700'
-                              }`}
-                            >
-                              {khataOtpStatus.message}
-                            </p>
+                          </p>
+                          {!cust.phone_verified && isPhoneEditorOpen && (
+                            <div className="mt-2 grid gap-2">
+                              <div className="flex flex-col gap-2 sm:flex-row">
+                                <input
+                                  type="tel"
+                                  inputMode="numeric"
+                                  aria-label={`10-digit mobile for ${cust.name}`}
+                                  placeholder="10-digit mobile"
+                                  value={phoneDraft}
+                                  onChange={(event) =>
+                                    handleKhataPhoneChange(cust.id, event.target.value, (phone) =>
+                                      setCustomerPhoneDrafts((previous) => ({
+                                        ...previous,
+                                        [otpKey]: phone
+                                      }))
+                                    )
+                                  }
+                                  className="w-full max-w-xs rounded-lg border px-3 py-2 text-sm outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => handleSendKhataOtp(cust.id, phoneDraft)}
+                                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-700 hover:bg-emerald-100"
+                                >
+                                  <MessageCircle className="h-4 w-4" aria-hidden="true" />
+                                  Send OTP via WhatsApp
+                                </button>
+                              </div>
+                              {hasPendingOtp && (
+                                <>
+                                  <div className="flex flex-wrap gap-2">
+                                    <input
+                                      type="text"
+                                      inputMode="numeric"
+                                      autoComplete="one-time-code"
+                                      maxLength={4}
+                                      aria-label="Enter Customer OTP"
+                                      placeholder="Enter Customer OTP"
+                                      value={khataOtpInput}
+                                      onChange={(event) =>
+                                        setKhataOtpInput(
+                                          event.target.value.replace(/\D/g, '').slice(0, 4)
+                                        )
+                                      }
+                                      className="w-40 rounded-lg border px-3 py-2 text-sm outline-none"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void handleVerifyKhataOtp(cust.id, phoneDraft, cust)
+                                      }
+                                      className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-500"
+                                    >
+                                      <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                                      Verify
+                                    </button>
+                                  </div>
+                                  <p className="text-xs text-slate-500">
+                                    Send the prefilled WhatsApp message, then ask the customer to read the code. The OTP expires in 5 minutes.
+                                  </p>
+                                </>
+                              )}
+                            </div>
                           )}
-                      </div>
-                      <div className="flex flex-wrap items-center justify-end gap-2">
-                        <div className="text-right">
+                          {khataOtpStatus.customerId === String(cust.id) &&
+                            khataOtpStatus.message && (
+                              <p
+                                role="status"
+                                aria-live="polite"
+                                className={`mt-2 rounded-lg px-3 py-2 text-xs ${
+                                  khataOtpStatus.tone === 'error'
+                                    ? 'bg-rose-50 text-rose-700'
+                                    : 'bg-emerald-50 text-emerald-700'
+                                }`}
+                              >
+                                {khataOtpStatus.message}
+                              </p>
+                            )}
+                        </div>
+                        <div className="shrink-0 text-right">
                           <p className="text-lg font-extrabold text-amber-700">₹{cust.balance}</p>
                           <p className="text-[11px] text-slate-400">Outstanding</p>
                         </div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => sendKhataWhatsAppReminder(cust)}
-                            className="px-3 py-1.5 bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 rounded-lg text-xs font-bold"
-                          >
-                            📲 WhatsApp Reminder / Receipt
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handlePrintKhataReceipt(cust)}
-                            className="px-3 py-1.5 bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 rounded-lg text-xs font-bold"
-                          >
-                            🧾 Receipt
-                          </button>
-                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => sendKhataWhatsAppReminder(cust)}
+                          className="inline-flex min-w-0 items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-700 hover:bg-emerald-100"
+                        >
+                          <MessageCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                          WhatsApp Reminder / Receipt
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handlePrintKhataReceipt(cust)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-800 hover:bg-amber-100"
+                        >
+                          <Receipt className="h-4 w-4" aria-hidden="true" />
+                          Receipt
+                        </button>
                       </div>
                     </div>
                   );
@@ -3720,22 +3866,22 @@ function App() {
         )}
       </main>
 
-      {deviceInfo.isMobile && (
-        <nav
-          aria-label="Mobile navigation"
-          className={`fixed bottom-0 inset-x-0 z-40 flex justify-around border-t px-3 pt-2 shadow-lg ${
-            isApple
-              ? 'bg-white/85 backdrop-blur-xl border-slate-200/80'
-              : 'bg-white border-slate-200'
-          }`}
-          style={{ paddingBottom: 'calc(env(safe-area-inset-bottom) + 0.75rem)' }}
-        >
+      <nav
+        aria-label="Main navigation"
+        className={`fixed bottom-0 left-1/2 z-40 flex w-full max-w-xl -translate-x-1/2 justify-around border-t px-3 pt-2 shadow-lg md:bottom-4 md:rounded-2xl md:border ${
+          isApple
+            ? 'bg-white/85 backdrop-blur-xl border-slate-200/80'
+            : 'bg-white border-slate-200'
+        }`}
+        style={{ paddingBottom: 'calc(env(safe-area-inset-bottom) + 0.75rem)' }}
+      >
           {[
-            { id: 'customer', label: 'Find Items', icon: '🔍' },
-            { id: 'shopkeeper', label: 'My Dukaan', icon: '🏪' },
-            { id: 'home', label: 'Home', icon: '⌂' }
+            { id: 'customer', label: 'Find Items', icon: Search },
+            { id: 'shopkeeper', label: 'My Dukaan', icon: Store },
+            { id: 'home', label: 'Home', icon: Home }
           ].map((item) => {
             const active = view === item.id;
+            const Icon = item.icon;
             return (
               <button
                 key={item.id}
@@ -3755,14 +3901,13 @@ function App() {
                       : ''
                   }`}
                 >
-                  {item.icon}
+                  <Icon className="mx-auto h-5 w-5" aria-hidden="true" />
                 </span>
                 <span>{item.label}</span>
               </button>
             );
           })}
-        </nav>
-      )}
+      </nav>
     </div>
   );
 }
