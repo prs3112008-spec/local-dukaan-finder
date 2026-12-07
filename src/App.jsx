@@ -21,7 +21,6 @@ import {
   Receipt,
   Search,
   ShieldCheck,
-  ShoppingBag,
   Sparkles,
   Star,
   Store,
@@ -44,7 +43,6 @@ import {
   BASE_STORES
 } from './data/stores';
 import { supabase } from './lib/supabase';
-import { detectDevicePlatform } from './utils/devicePlatform';
 import { logDevError, toSafeUserError } from './utils/errors';
 import {
   claimCooldown,
@@ -77,6 +75,65 @@ const VOICE_LANGUAGES = [
   { value: 'hi-IN', label: 'हिं' },
   { value: 'gu-IN', label: 'ગુજ' }
 ];
+const VADODARA_LOCALITIES = [
+  'All Vadodara',
+  'Waghodia Road',
+  'Alkapuri',
+  'Subhanpura',
+  'Kareli Baug'
+];
+const LOCALITY_COORDINATES = {
+  'All Vadodara': { lat: 22.3072, lng: 73.1812 },
+  'Waghodia Road': { lat: 22.294, lng: 73.24 },
+  Alkapuri: { lat: 22.3133, lng: 73.1853 },
+  Subhanpura: { lat: 22.2948, lng: 73.1962 },
+  'Kareli Baug': { lat: 22.3065, lng: 73.1812 }
+};
+const CURRENCY_FORMATTER = new Intl.NumberFormat('en-IN', {
+  style: 'currency',
+  currency: 'INR',
+  maximumFractionDigits: 0
+});
+
+function formatCurrency(amount) {
+  const value = Number(amount);
+  return CURRENCY_FORMATTER.format(Number.isFinite(value) ? value : 0);
+}
+
+function normalizeInventoryUnit(value) {
+  const cleanUnit = String(value || '').trim();
+  const measure = cleanUnit.match(/^(?:\d+(?:\.\d+)?\s*)?(kg|g|l|ml)$/i);
+  if (measure) return measure[1].toLowerCase() === 'l' ? 'L' : measure[1].toLowerCase();
+  const normalized = cleanUnit.toLowerCase();
+  if (['kg', 'g', 'l', 'ml', 'pack', 'piece', 'dozen'].includes(normalized)) {
+    return normalized === 'l' ? 'L' : normalized;
+  }
+  return 'pack';
+}
+
+function formatQuantityUnit(quantity, unit) {
+  const count = Number(quantity) || 0;
+  const cleanUnit = String(unit || 'unit').trim();
+  const measuredUnit = cleanUnit.match(/^(\d+(?:\.\d+)?)\s*(kg|g|l|ml)$/i);
+  if (measuredUnit) {
+    const [, amount, measure] = measuredUnit;
+    const numericAmount = Number(amount);
+    const label = measure.toLowerCase() === 'l' ? 'L' : measure.toLowerCase();
+    if (numericAmount === 1) return `${count} ${label}`;
+    if (count === 1) return `${numericAmount} ${label}`;
+    return `${count} × ${numericAmount} ${label}`;
+  }
+  const normalizedUnit = cleanUnit.toLowerCase();
+  const label =
+    count === 1
+      ? cleanUnit
+      : normalizedUnit === 'pack'
+      ? 'packs'
+      : normalizedUnit === 'piece'
+      ? 'pieces'
+      : cleanUnit;
+  return `${count} ${label}`;
+}
 
 function computeStockStatus(qty, lowThreshold = 3) {
   if (qty <= 0) return 'out_of_stock';
@@ -99,7 +156,7 @@ function readDraftItem() {
     return {
       newItemName: typeof draft.newItemName === 'string' ? draft.newItemName : '',
       newItemPrice: typeof draft.newItemPrice === 'string' ? draft.newItemPrice : '',
-      newItemUnit: typeof draft.newItemUnit === 'string' ? draft.newItemUnit : '1kg',
+      newItemUnit: draft.newItemUnit ? normalizeInventoryUnit(draft.newItemUnit) : 'kg',
       newItemStockQty:
         typeof draft.newItemStockQty === 'string' || typeof draft.newItemStockQty === 'number'
           ? String(draft.newItemStockQty)
@@ -107,7 +164,7 @@ function readDraftItem() {
     };
   } catch (error) {
     logDevError('Could not restore add-item draft:', error);
-    return { newItemName: '', newItemPrice: '', newItemUnit: '1kg', newItemStockQty: '10' };
+    return { newItemName: '', newItemPrice: '', newItemUnit: 'kg', newItemStockQty: '10' };
   }
 }
 
@@ -210,6 +267,7 @@ function App() {
   );
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedArea, setSelectedArea] = useState('All');
+  const [selectedLocality, setSelectedLocality] = useState('All Vadodara');
   const [inStockOnly, setInStockOnly] = useState(false);
   const [voiceLang, setVoiceLang] = useState(readVoiceLanguage);
 
@@ -229,7 +287,6 @@ function App() {
   const [passwordUpdateMessage, setPasswordUpdateMessage] = useState('');
   const [passwordUpdateError, setPasswordUpdateError] = useState('');
   const [updatingPassword, setUpdatingPassword] = useState(false);
-  const [deviceInfo, setDeviceInfo] = useState(() => detectDevicePlatform());
 
   // New Store Onboarding States
   const [newStoreName, setNewStoreName] = useState('');
@@ -322,6 +379,7 @@ function App() {
   const [ocrCorrections, setOcrCorrections] = useState({});
   const [ocrEditableTokens, setOcrEditableTokens] = useState([]);
   const [ocrConfirmed, setOcrConfirmed] = useState(false);
+  const [scannerOpen, setScannerOpen] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [voiceStatus, setVoiceStatus] = useState('');
   const [searchMode, setSearchMode] = useState('or');
@@ -330,26 +388,8 @@ function App() {
     typeof window !== 'undefined' &&
     !!(window.SpeechRecognition || window.webkitSpeechRecognition);
 
-  const isApple = deviceInfo.os === 'ios' || deviceInfo.os === 'mac';
-  const isAndroid = deviceInfo.os === 'android';
-
-  const platformSurfaceClass = isApple
-    ? 'bg-white/85 backdrop-blur-xl border border-slate-200/80 rounded-3xl shadow-sm'
-    : isAndroid
-    ? 'bg-white border border-indigo-100 rounded-[28px] shadow-md'
-    : 'bg-white border border-slate-200 rounded-2xl shadow-sm';
-
-  const platformButtonClass = isApple
-    ? 'rounded-2xl active:scale-[0.98] transition-all'
-    : isAndroid
-    ? 'rounded-full active:scale-95 transition-all shadow-sm'
-    : 'rounded-xl transition-all';
-
-  useEffect(() => {
-    const handleResize = () => setDeviceInfo(detectDevicePlatform());
-    window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
-  }, []);
+  const platformSurfaceClass = 'rounded-lg border border-slate-200 bg-white shadow-xs';
+  const platformButtonClass = 'rounded-lg transition-colors';
 
   // Listen to Supabase Auth Session
   useEffect(() => {
@@ -414,7 +454,6 @@ function App() {
       if (storesData && storesData.length > 0) {
         const merged = storesData.map((st) => ({
           ...st,
-          defaultDistance: st.id === matchedStoreId ? '250m' : '650m',
           items: (itemsData || []).filter((it) => it.store_id === st.id)
         }));
         setRemoteStores(merged);
@@ -553,7 +592,7 @@ function App() {
     if (
       !newItemInput.trim() &&
       !newItemPrice.trim() &&
-      newItemUnit === '1kg' &&
+      newItemUnit === 'kg' &&
       newItemStockQty === '10'
     ) {
       localStorage.removeItem('dukaan_draft_item');
@@ -797,7 +836,6 @@ function App() {
           name: 'Rudra Daily Essentials',
           area: 'Waghodia Road',
           phone: '919825011103',
-          defaultDistance: '250m',
           rating: '5.0',
           address: 'Waghodia Road, Near Parul Cross Lane, Vadodara',
           lat: 22.2912,
@@ -808,16 +846,15 @@ function App() {
       ];
 
   const allStores = rawStores.map((store) => {
-    if (!userCoords) {
-      return { ...store, computedDistance: store.defaultDistance || '500m', sortKm: 999 };
-    }
-    const km = calculateDistanceKm(userCoords.lat, userCoords.lng, store.lat, store.lng);
+    const origin = userCoords || LOCALITY_COORDINATES[selectedLocality];
+    const km =
+      origin && Number.isFinite(Number(store.lat)) && Number.isFinite(Number(store.lng))
+        ? calculateDistanceKm(origin.lat, origin.lng, Number(store.lat), Number(store.lng))
+        : 0.35;
     return { ...store, computedDistance: formatDistance(km), sortKm: km };
   });
 
-  const sortedStores = userCoords
-    ? [...allStores].sort((a, b) => a.sortKm - b.sortKm)
-    : allStores;
+  const sortedStores = [...allStores].sort((a, b) => a.sortKm - b.sortKm);
 
   const areas = ['All', ...Array.from(new Set(allStores.map((s) => s.area)))];
 
@@ -1124,11 +1161,11 @@ function App() {
         `Hello ${store.name}, I found your shop on Local Dukaan Finder. Order ref: ${orderId
           .slice(0, 8)
           .toUpperCase()}. Please confirm these items:\n\n${selected
-          .map((item, idx) => `${idx + 1}. ${item.qty || 1} × ${item.name} (${item.unit}) - ₹${item.price} each`)
-          .join('\n')}\n\nEstimated Total: ₹${selected.reduce(
+          .map((item, idx) => `${idx + 1}. ${item.qty || 1} × ${item.name} (${item.unit}) - ${formatCurrency(item.price)} each`)
+          .join('\n')}\n\nEstimated Total: ${formatCurrency(selected.reduce(
           (sum, item) => sum + Number(item.price) * (Number(item.qty) || 1),
           0
-        )}`;
+        ))}`;
       whatsappWindow.location.href = `https://wa.me/${store.phone}?text=${encodeURIComponent(message)}`;
       setCart((prev) => ({ ...prev, [store.id]: [] }));
     } catch (error) {
@@ -1188,9 +1225,12 @@ function App() {
   };
 
   const handleImageUpload = (e) => {
-    const file = e.target.files[0];
+    const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
 
+    setScannerOpen(false);
+    setView('customer');
     setOcrLoading(true);
     Tesseract.recognize(file, 'eng')
       .then(({ data: { text } }) => {
@@ -1332,7 +1372,7 @@ function App() {
 
   const handleSelectMasterSuggestion = (mp) => {
     setNewItemInput(mp.canonical_name);
-    if (mp.default_unit) setNewItemUnit(mp.default_unit);
+    if (mp.default_unit) setNewItemUnit(normalizeInventoryUnit(mp.default_unit));
     if (newItemPhotoPreview) URL.revokeObjectURL(newItemPhotoPreview);
     setNewItemPhotoFile(null);
     setNewItemPhotoPreview('');
@@ -1537,7 +1577,7 @@ function App() {
 
       setNewItemInput('');
       setNewItemPrice('');
-      setNewItemUnit('1kg');
+      setNewItemUnit('kg');
       setNewItemStockQty('10');
       if (newItemPhotoPreview) URL.revokeObjectURL(newItemPhotoPreview);
       setNewItemPhotoFile(null);
@@ -2119,10 +2159,7 @@ function App() {
   };
 
   const formatKhataAmount = (value) => {
-    const amount = Number(value);
-    return `₹${(Number.isFinite(amount) ? amount : 0).toLocaleString('en-IN', {
-      maximumFractionDigits: 2
-    })}`;
+    return formatCurrency(value);
   };
 
   const getKhataEntryLabel = (entry) => {
@@ -2333,156 +2370,251 @@ function App() {
   };
 
   return (
-    <div
-      className="min-h-screen bg-slate-50 pb-32 font-sans text-slate-800"
-    >
-      {view === 'home' ? (
-        <header className="bg-gradient-to-r from-indigo-600 via-purple-600 to-indigo-700 text-white py-10 px-4 text-center shadow-lg">
-          <button
-            type="button"
-            onClick={() => void fetchSupabaseData()}
-            title="Tap to reconnect"
-            className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold bg-white/15 hover:bg-white/25 text-white transition"
-          >
-            <span
-              className={`w-2 h-2 rounded-full ${
-                dbLoading
-                  ? 'bg-amber-300 animate-pulse'
-                  : dbConnected
-                  ? 'bg-emerald-400'
-                  : 'bg-rose-400'
-              }`}
-            />
-            {dbLoading
-              ? 'Connecting...'
-              : dbConnected
-              ? realtimeLive
-                ? 'Live Stock Updates'
-                : 'Stock Updates Available'
-              : 'Offline — tap to retry'}
-          </button>
-
-          <h1 className="mt-3 flex items-center justify-center gap-2 text-4xl font-extrabold tracking-tight drop-shadow-md">
-            <Store className="h-8 w-8" aria-hidden="true" />
-            Local Dukaan Finder
-          </h1>
-          <p className="text-indigo-100 mt-2 text-lg max-w-2xl mx-auto">
-            Find everyday essentials at nearby kirana stores, check availability, and order directly on WhatsApp.
-          </p>
-
-          <div className="mt-7 flex flex-wrap justify-center gap-3">
+    <div className="min-h-screen bg-slate-50 font-sans text-slate-800">
+      <header className="sticky top-0 z-40 border-b border-slate-200 bg-white">
+        <div className="mx-auto flex min-h-16 max-w-7xl items-center justify-between gap-3 px-3 sm:px-5">
+          <div className="flex min-w-0 items-center gap-2 sm:gap-4">
             <button
-              onClick={() => setView('customer')}
-              className={`inline-flex items-center gap-2 px-6 py-3 font-bold shadow-md ${platformButtonClass} ${
-                view === 'customer'
-                  ? 'bg-white text-indigo-700 ring-4 ring-indigo-300'
-                  : 'bg-indigo-500 hover:bg-indigo-400 text-white'
-              }`}
+              type="button"
+              onClick={() => setView('home')}
+              className="flex shrink-0 items-center gap-2 text-left font-bold text-slate-900"
             >
-              <Search className="h-5 w-5" aria-hidden="true" />
-              Find Items Nearby
+              <Store className="h-5 w-5 text-emerald-700" aria-hidden="true" />
+              <span className="whitespace-nowrap text-[11px] font-bold sm:text-base">
+                Local Dukaan Finder
+              </span>
+            </button>
+            <label className="flex min-w-0 items-center gap-1 text-xs text-slate-500">
+              <MapPin className="hidden h-4 w-4 shrink-0 sm:block" aria-hidden="true" />
+              <select
+                aria-label="Select Vadodara locality"
+                value={selectedLocality}
+                onChange={(event) => setSelectedLocality(event.target.value)}
+                className="max-w-32 rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs font-semibold text-slate-700 outline-none focus:border-emerald-700 sm:max-w-none"
+              >
+                {VADODARA_LOCALITIES.map((locality) => (
+                  <option key={locality} value={locality}>
+                    {locality}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+
+          <nav aria-label="Main navigation" className="hidden items-center gap-6 md:flex">
+            {[
+              { id: 'home', label: 'Home' },
+              { id: 'customer', label: 'Find Items' },
+              { id: 'shopkeeper', label: 'My Dukaan' }
+            ].map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setView(item.id)}
+                aria-current={view === item.id ? 'page' : undefined}
+                className={`border-b-2 py-5 text-sm font-semibold ${
+                  view === item.id
+                    ? 'border-emerald-700 text-emerald-800'
+                    : 'border-transparent text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </nav>
+
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void fetchSupabaseData()}
+              title="Refresh store connection"
+              className="inline-flex items-center gap-1.5 rounded-md px-2 py-1.5 text-[10px] font-semibold text-slate-600 hover:bg-slate-50 sm:px-3 sm:text-xs"
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  dbLoading
+                    ? 'animate-pulse bg-amber-500'
+                    : dbConnected
+                    ? 'bg-emerald-600'
+                    : 'bg-slate-400'
+                }`}
+              />
+              <span className="hidden lg:inline">
+                {dbLoading
+                  ? 'Connecting'
+                  : dbConnected
+                  ? realtimeLive
+                    ? 'Live'
+                    : 'Connected'
+                  : 'Offline'}
+              </span>
             </button>
             <button
+              type="button"
               onClick={() => setView('shopkeeper')}
-              className={`inline-flex items-center gap-2 px-6 py-3 font-bold shadow-md ${platformButtonClass} ${
-                view === 'shopkeeper'
-                  ? 'bg-white text-emerald-700 ring-4 ring-emerald-300'
-                  : 'bg-emerald-600 hover:bg-emerald-500 text-white'
-              }`}
+              className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 sm:px-3 sm:text-xs"
             >
-              <Store className="h-5 w-5" aria-hidden="true" />
-              Shopkeeper Login
+              {session ? 'My Dukaan' : <><span className="sm:hidden">Login</span><span className="hidden sm:inline">Shopkeeper Login</span></>}
             </button>
           </div>
-        </header>
-      ) : (
-        <header className="flex items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-3 shadow-sm">
-          <h1 className="flex items-center gap-2 text-lg font-extrabold text-slate-900">
-            <Store className="h-5 w-5 text-indigo-600" aria-hidden="true" />
-            Local Dukaan Finder
-          </h1>
-          <button
-            type="button"
-            onClick={() => void fetchSupabaseData()}
-            title="Tap to reconnect"
-            className="inline-flex shrink-0 items-center gap-2 rounded-full bg-slate-50 px-3 py-1.5 text-[11px] font-semibold text-slate-600 hover:bg-slate-100"
-          >
-            <span
-              className={`h-2 w-2 rounded-full ${
-                dbLoading
-                  ? 'bg-amber-400 animate-pulse'
-                  : dbConnected
-                  ? 'bg-emerald-500'
-                  : 'bg-rose-500'
-              }`}
-            />
-            {dbLoading
-              ? 'Connecting...'
-              : dbConnected
-              ? realtimeLive
-                ? 'Live Stock Updates'
-                : 'Stock Updates Available'
-              : 'Offline — tap to retry'}
-          </button>
-        </header>
-      )}
+        </div>
+      </header>
 
-      <main className="max-w-5xl mx-auto p-6 mt-4">
+      <main className="mx-auto mt-4 max-w-7xl px-3 pb-24 sm:px-5 md:pb-10">
         {view === 'home' && (
-          <div className="space-y-8 mt-4">
-            <div className={`${platformSurfaceClass} p-8 shadow-lg text-center`}>
-              <h2 className="text-2xl font-extrabold text-slate-900">
-                Stop walking shop-to-shop for daily essentials
-              </h2>
-              <p className="text-slate-500 mt-2 max-w-xl mx-auto">
-                Search any item by typing, speaking, or snapping a photo of your handwritten list. Compare prices across neighborhood stores in Vadodara.
-              </p>
+          <div className="space-y-6">
+            <section className={`${platformSurfaceClass} p-4 sm:p-6`}>
+              <div className="mb-4">
+                <p className="text-xs font-bold uppercase tracking-wide text-emerald-800">
+                  Vadodara neighbourhood stock
+                </p>
+                <h2 className="mt-1 text-xl font-bold text-slate-900 sm:text-2xl">
+                  Check live kirana stock in Vadodara
+                </h2>
+                <p className="mt-1 text-sm text-slate-600">
+                  Search nearby shops, compare availability, then contact the store directly.
+                </p>
+              </div>
 
-              <div className="mt-6 flex flex-col sm:flex-row gap-2 max-w-xl mx-auto">
+              <div className="flex flex-col gap-2 sm:flex-row">
                 <input
                   type="text"
                   placeholder="Search milk, rice, paneer..."
                   value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  onKeyDown={(e) => e.key === 'Enter' && setView('customer')}
-                  className="flex-1 p-3.5 border-2 border-indigo-500 rounded-xl focus:outline-none"
+                  onChange={(event) => setSearchQuery(event.target.value)}
+                  onKeyDown={(event) => event.key === 'Enter' && setView('customer')}
+                  className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3.5 py-3 text-sm outline-none focus:border-emerald-700 focus:ring-2 focus:ring-emerald-100"
                 />
                 <button
+                  type="button"
                   onClick={() => setView('customer')}
-                  className={`inline-flex items-center justify-center gap-2 px-6 py-3.5 bg-indigo-600 hover:bg-indigo-500 text-white font-bold shadow ${platformButtonClass}`}
+                  className="inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-700 px-5 py-3 text-sm font-bold text-white hover:bg-emerald-800"
                 >
                   <Search className="h-4 w-4" aria-hidden="true" />
                   Search Stock
                 </button>
               </div>
-            </div>
 
-            <div className="grid md:grid-cols-3 gap-5">
-              <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
-                <Camera className="mb-2 h-6 w-6 text-indigo-600" aria-hidden="true" />
-                <h3 className="font-bold text-lg text-slate-900">Shop from Your List</h3>
-                <p className="text-sm text-slate-500 mt-1">
-                  Take a photo of your grocery list and quickly match the items with nearby store catalogs.
-                </p>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Voice search language">
+                  {VOICE_LANGUAGES.map((language) => (
+                    <button
+                      key={language.value}
+                      type="button"
+                      aria-pressed={voiceLang === language.value}
+                      onClick={() => setVoiceLang(language.value)}
+                      className={`rounded-md border px-2 py-1.5 text-xs font-semibold ${
+                        voiceLang === language.value
+                          ? 'border-emerald-700 bg-emerald-50 text-emerald-800'
+                          : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      {language.label}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => startVoiceRecognition('customer')}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  <Mic className="h-4 w-4" aria-hidden="true" />
+                  {isListening ? 'Listening...' : 'Voice'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setScannerOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  <Camera className="h-4 w-4" aria-hidden="true" />
+                  Scan Slip
+                </button>
+                {voiceStatus && (
+                  <span role="status" aria-live="polite" className="text-xs text-slate-600">
+                    {voiceStatus}
+                  </span>
+                )}
               </div>
-              <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
-                <MessageCircle className="mb-2 h-6 w-6 text-emerald-600" aria-hidden="true" />
-                <h3 className="font-bold text-lg text-slate-900">Order on WhatsApp</h3>
-                <p className="text-sm text-slate-500 mt-1">
-                  Tap items on any store card to build a mini basket and send an itemized order directly to the shopkeeper.
-                </p>
+
+              <div className="mt-4 flex flex-wrap gap-2">
+                {['Amul Milk', 'Basmati Rice', 'Paneer', 'Bread', 'Waghodia Road'].map((filter) => (
+                  <button
+                    key={filter}
+                    type="button"
+                    onClick={() => {
+                      if (filter === 'Waghodia Road') {
+                        setSelectedLocality(filter);
+                        setSelectedArea(filter);
+                      } else {
+                        setSelectedArea('All');
+                        setSearchQuery(filter === 'Amul Milk' ? 'Amul Gold Milk' : filter);
+                      }
+                      setView('customer');
+                    }}
+                    className="rounded-full border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-emerald-700 hover:bg-emerald-50"
+                  >
+                    {filter}
+                  </button>
+                ))}
               </div>
-              <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
-                <ShieldCheck className="mb-2 h-6 w-6 text-amber-600" aria-hidden="true" />
-                <h3 className="font-bold text-lg text-slate-900">Private, Owner-Only Khata</h3>
-                <p className="text-sm text-slate-500 mt-1">
-                  Shopkeepers manage their own inventory and customer credit ledger through a private account.
-                </p>
+            </section>
+
+            <section className={`${platformSurfaceClass} p-4 sm:p-5`}>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-lg font-bold text-slate-900">Popular Stores in Vadodara</h3>
+                  <p className="text-sm text-slate-600">Browse nearby shops and their listed stock.</p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setScannerOpen(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    <Camera className="h-4 w-4" aria-hidden="true" />
+                    Scan Handwritten List
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setView('shopkeeper')}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    <BookOpen className="h-4 w-4" aria-hidden="true" />
+                    Open Shopkeeper Khata
+                  </button>
+                </div>
               </div>
-            </div>
-            <p className="flex items-center justify-center gap-2 text-sm font-semibold text-slate-500">
-              <ShoppingBag className="h-4 w-4 text-indigo-600" aria-hidden="true" />
-              Instant Neighborhood Sync keeps nearby stock information current.
+              <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                {allStores.slice(0, 4).map((store) => (
+                  <button
+                    key={store.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedArea(store.area);
+                      setSearchQuery('');
+                      setView('customer');
+                    }}
+                    className="rounded-lg border border-slate-200 bg-white p-4 text-left hover:border-emerald-700 hover:bg-emerald-50/30"
+                  >
+                    <span className="block font-bold text-slate-900">{store.name}</span>
+                    <span className="mt-1 block text-xs text-slate-600">
+                      {store.items.length} items listed · {store.area}
+                    </span>
+                    <span className="mt-3 flex flex-wrap gap-1.5">
+                      <span className="rounded-full bg-emerald-50 px-2 py-1 text-[10px] font-semibold text-emerald-800">
+                        Open till {store.closing_time || '10:30 PM'}
+                      </span>
+                      <span className="rounded-full bg-slate-100 px-2 py-1 text-[10px] font-semibold text-slate-600">
+                        Updated today
+                      </span>
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </section>
+
+            <p className="border-t border-slate-200 py-3 text-center text-xs text-slate-500">
+              {allStores.length} stores active in Vadodara <span aria-hidden="true">•</span> Direct WhatsApp ordering
             </p>
           </div>
         )}
@@ -2492,36 +2624,35 @@ function App() {
             <div className={`${platformSurfaceClass} p-6`}>
               <div className="md:flex justify-between items-center border-b pb-4">
                 <div>
-                  <h3 className="text-2xl font-bold text-indigo-700">Find Items Nearby</h3>
+                  <h3 className="text-2xl font-bold text-slate-900">Find Items Nearby</h3>
                   <p className="text-slate-400 text-xs mt-0.5">
                     Find items even with spelling variations • Sort by distance • Order on WhatsApp
                   </p>
                 </div>
 
-                <div className="mt-4 md:mt-0 bg-indigo-50 border border-indigo-200 p-3 rounded-xl flex flex-wrap items-center gap-2">
-                  <label className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold px-3 py-2 rounded-lg cursor-pointer shadow-sm">
-                    <span className="inline-flex items-center gap-1.5">
-                      <Camera className="h-4 w-4" aria-hidden="true" />
-                      Scan Slip
-                    </span>
-                    <input type="file" accept="image/*" onChange={handleImageUpload} className="hidden" />
-                  </label>
+                <div className="mt-4 flex flex-wrap items-center gap-2 md:mt-0">
+                  <button
+                    type="button"
+                    onClick={() => setScannerOpen(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    <Camera className="h-4 w-4" aria-hidden="true" />
+                    Scan Slip
+                  </button>
                   <div className="flex flex-col items-start gap-1">
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
                         onClick={() => startVoiceRecognition('customer')}
-                        className="bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold px-3 py-2 rounded-lg shadow-sm"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                       >
-                        <span className="inline-flex items-center gap-1.5">
-                          <Mic className="h-4 w-4" aria-hidden="true" />
-                          {isListening ? 'Listening...' : 'Voice'}
-                        </span>
+                        <Mic className="h-4 w-4" aria-hidden="true" />
+                        {isListening ? 'Listening...' : 'Voice'}
                       </button>
                       <div
                         role="group"
                         aria-label="Voice search language"
-                        className="inline-flex rounded-lg border border-indigo-200 bg-white p-0.5"
+                        className="inline-flex rounded-lg border border-slate-300 bg-white p-0.5"
                       >
                         {VOICE_LANGUAGES.map((language) => (
                           <button
@@ -2531,8 +2662,8 @@ function App() {
                             onClick={() => setVoiceLang(language.value)}
                             className={`rounded-md px-2 py-1.5 text-xs font-bold ${
                               voiceLang === language.value
-                                ? 'bg-indigo-600 text-white'
-                                : 'text-indigo-700 hover:bg-indigo-50'
+                                ? 'bg-emerald-700 text-white'
+                                : 'text-slate-700 hover:bg-slate-50'
                             }`}
                           >
                             {language.label}
@@ -2545,7 +2676,7 @@ function App() {
                         role="status"
                         aria-live="polite"
                         className={`max-w-64 text-[10px] leading-tight ${
-                          voiceStatus === 'Listening...' ? 'text-indigo-700' : 'text-rose-700'
+                          voiceStatus === 'Listening...' ? 'text-emerald-700' : 'text-rose-700'
                         }`}
                       >
                         {voiceStatus}
@@ -2555,7 +2686,7 @@ function App() {
                   <button
                     type="button"
                     onClick={detectLocation}
-                    className="bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold px-3 py-2 rounded-lg shadow-sm"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                   >
                     <span className="inline-flex items-center gap-1.5">
                       <MapPin className="h-4 w-4" aria-hidden="true" />
@@ -2565,7 +2696,7 @@ function App() {
                   <button
                     type="button"
                     onClick={() => setSearchMode((prev) => (prev === 'and' ? 'or' : 'and'))}
-                    className="bg-white border border-indigo-200 text-indigo-700 text-xs px-3 py-2 rounded-lg font-semibold"
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                   >
                     Match: {searchMode.toUpperCase()}
                   </button>
@@ -2577,13 +2708,13 @@ function App() {
                 placeholder="Search milk, rice, paneer..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full p-4 mt-4 border-2 border-indigo-500 rounded-xl text-lg focus:outline-none focus:ring-4 focus:ring-indigo-100"
+                className="mt-4 w-full rounded-lg border border-slate-300 p-4 text-lg outline-none focus:border-emerald-700 focus:ring-2 focus:ring-emerald-100"
               />
 
               {visualSuggestions.length > 0 && (
-                <div className="mt-3 bg-indigo-50/70 border border-indigo-100 rounded-xl p-3">
+                <div className="mt-3 rounded-lg border border-slate-200 bg-white p-3">
                   <div className="flex items-center justify-between mb-2">
-                    <span className="text-[11px] font-extrabold uppercase tracking-wide text-indigo-700">
+                    <span className="text-[11px] font-extrabold uppercase tracking-wide text-slate-700">
                       <span className="inline-flex items-center gap-1.5">
                         <Sparkles className="h-4 w-4" aria-hidden="true" />
                         Matching Items (Tap to select)
@@ -2599,14 +2730,14 @@ function App() {
                         key={sug.id}
                         type="button"
                         onClick={() => setSearchQuery(sug.name)}
-                        className="group text-left rounded-xl border border-slate-200 hover:border-indigo-400 p-2 transition-all bg-white hover:shadow-md"
+                        className="group rounded-lg border border-slate-200 bg-white p-2 text-left transition-colors hover:border-emerald-700"
                       >
                         <img
                           src={sug.image}
                           alt={sug.name}
                           className="w-full h-16 object-cover rounded-lg mb-1.5 bg-slate-50"
                         />
-                        <div className="font-bold text-xs text-slate-900 truncate group-hover:text-indigo-700">
+                        <div className="truncate text-xs font-bold text-slate-900 group-hover:text-emerald-800">
                           {sug.name}
                         </div>
                         <div className="text-[10px] text-slate-500 truncate">{sug.localAliases}</div>
@@ -2615,7 +2746,7 @@ function App() {
                             {sug.inStockStores} {sug.inStockStores === 1 ? 'shop' : 'shops'}
                           </span>
                           {sug.minPrice > 0 && (
-                            <span className="text-slate-600">from ₹{sug.minPrice}</span>
+                            <span className="text-slate-600">from {formatCurrency(sug.minPrice)}</span>
                           )}
                         </div>
                       </button>
@@ -2632,7 +2763,7 @@ function App() {
                       onClick={() => setSelectedArea(area)}
                       className={`text-xs px-3 py-1.5 rounded-full font-semibold transition-all ${
                         selectedArea === area
-                          ? 'bg-indigo-600 text-white'
+                          ? 'bg-emerald-700 text-white'
                           : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                       }`}
                     >
@@ -2645,14 +2776,14 @@ function App() {
                     type="checkbox"
                     checked={inStockOnly}
                     onChange={(e) => setInStockOnly(e.target.checked)}
-                    className="rounded text-indigo-600"
+                    className="rounded text-emerald-700"
                   />
                   Hide Out-of-Stock Items
                 </label>
               </div>
 
               {ocrLoading && (
-                <p className="mt-3 text-xs text-indigo-600 font-semibold animate-pulse">
+                <p className="mt-3 text-xs text-emerald-700 font-semibold animate-pulse">
                   Reading your handwritten list...
                 </p>
               )}
@@ -2690,7 +2821,7 @@ function App() {
                           setOcrConfirmed(true);
                         }
                       }}
-                      className="bg-indigo-600 text-white text-xs font-bold px-3 py-1.5 rounded-lg"
+                      className="bg-emerald-700 text-white text-xs font-bold px-3 py-1.5 rounded-lg"
                     >
                       Apply & Search
                     </button>
@@ -2719,7 +2850,7 @@ function App() {
             </div>
 
             {filteredStores.length === 0 ? (
-              <div className="bg-white rounded-2xl p-8 border border-slate-200 text-center">
+              <div className="rounded-lg border border-slate-200 bg-white p-8 text-center">
                 <p className="text-slate-600 font-semibold">No matching stores found in {selectedArea}.</p>
                 <p className="text-xs text-slate-400 mt-1">Try switching area to "All" or Match mode to "OR".</p>
               </div>
@@ -2740,7 +2871,7 @@ function App() {
                   return (
                     <div
                       key={store.id}
-                      className="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm flex flex-col justify-between hover:border-indigo-400 transition-all"
+                      className="flex flex-col justify-between rounded-lg border border-slate-200 bg-white p-5 shadow-xs transition-colors hover:border-emerald-700"
                     >
                       <div>
                         <div className="flex justify-between items-start gap-2">
@@ -2759,8 +2890,16 @@ function App() {
                               <MapPin className="mr-1 inline h-4 w-4" aria-hidden="true" />
                               {store.address}
                             </p>
+                            <div className="mt-2 flex flex-wrap gap-1.5">
+                              <span className="rounded-full bg-emerald-50 px-2 py-1 text-[10px] font-semibold text-emerald-800">
+                                Open till {store.closing_time || '10:30 PM'}
+                              </span>
+                              <span className="rounded-full bg-slate-100 px-2 py-1 text-[10px] font-semibold text-slate-600">
+                                Updated today
+                              </span>
+                            </div>
                           </div>
-                          <span className="bg-indigo-50 text-indigo-700 text-xs font-extrabold px-2.5 py-1 rounded-full shrink-0">
+                          <span className="shrink-0 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-extrabold text-slate-700">
                             {store.computedDistance}
                           </span>
                         </div>
@@ -2777,7 +2916,7 @@ function App() {
                                 {storeCart.length > 0 && (
                                   <span className="text-xs font-bold text-emerald-700">
                                     {storeCart.reduce((sum, item) => sum + (Number(item.qty) || 1), 0)} items
-                                    (₹{basketTotal})
+                                    ({formatCurrency(basketTotal)})
                                   </span>
                                 )}
                               </div>
@@ -2807,12 +2946,12 @@ function App() {
                                         : isSelected
                                         ? 'bg-emerald-600 text-white border-emerald-600 font-bold shadow-sm'
                                         : isMatched
-                                        ? 'bg-indigo-600 text-white border-indigo-600 font-semibold'
-                                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-indigo-300'
+                                        ? 'bg-emerald-50 text-emerald-800 border-emerald-300 font-semibold'
+                                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-slate-400'
                                     }`}
                                   >
                                     <span>{item.name}</span>
-                                    <span className="opacity-80">₹{item.price}</span>
+                                    <span className="opacity-80">{formatCurrency(item.price)}</span>
                                     {item.status === 'low_stock' && !isSelected && (
                                       <span className="w-1.5 h-1.5 rounded-full bg-amber-500" title="Low Stock" />
                                     )}
@@ -2862,21 +3001,21 @@ function App() {
                         <button
                           onClick={() => sendWhatsAppOrder(store)}
                           disabled={submittingOrderStoreId === store.id}
-                          className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-bold py-2.5 rounded-xl text-xs transition-all shadow-sm"
+                          className="rounded-lg bg-[#16A34A] py-2.5 text-xs font-bold text-white transition-colors hover:bg-green-700 disabled:opacity-60"
                         >
                           <span className="inline-flex items-center gap-1.5">
                             <MessageCircle className="h-4 w-4" aria-hidden="true" />
                             {submittingOrderStoreId === store.id
                               ? 'Submitting...'
                               : storeCart.length > 0
-                              ? `Order (${storeCart.length} • ₹${basketTotal})`
+                              ? `Order (${storeCart.length} • ${formatCurrency(basketTotal)})`
                               : 'Ask on WhatsApp'}
                           </span>
                         </button>
                         <button
                           type="button"
                           onClick={() => openRequestForStore(store, searchQuery)}
-                          className="px-3 py-2 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-bold transition"
+                          className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
                         >
                           <span className="inline-flex items-center gap-1.5">
                             <Package className="h-4 w-4" aria-hidden="true" />
@@ -2885,7 +3024,7 @@ function App() {
                         </button>
                         <button
                           onClick={() => openGoogleMaps(store.lat, store.lng)}
-                          className="bg-sky-600 hover:bg-sky-500 text-white font-bold py-2.5 rounded-xl text-xs transition-all shadow-sm"
+                          className="rounded-lg border border-slate-300 bg-white py-2.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
                         >
                           <span className="inline-flex items-center gap-1.5">
                             <Navigation className="h-4 w-4" aria-hidden="true" />
@@ -2902,7 +3041,7 @@ function App() {
         )}
 
         {view === 'customer' && (
-          <div className="mt-5 bg-amber-50/80 border border-amber-200 rounded-2xl p-4 shadow-sm">
+          <div className="mt-5 rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
             <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
               <div>
                 <h3 className="text-sm font-extrabold text-amber-950">
@@ -2971,7 +3110,7 @@ function App() {
               <button
                 type="submit"
                 disabled={submittingDemand}
-                className="sm:col-span-12 py-2.5 px-4 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-sm font-bold transition disabled:opacity-60"
+                className="sm:col-span-12 rounded-lg bg-emerald-700 px-4 py-2.5 text-sm font-bold text-white transition hover:bg-emerald-800 disabled:opacity-60"
               >
                 <span className="inline-flex items-center gap-1.5">
                   <MessageCircle className="h-4 w-4" aria-hidden="true" />
@@ -2992,9 +3131,9 @@ function App() {
         )}
 
         {view === 'shopkeeper' && isPasswordRecovery && (
-          <div className="max-w-md mx-auto bg-white border border-indigo-200 rounded-2xl shadow-lg p-6 mt-6">
+          <div className="mx-auto mt-6 max-w-md rounded-lg border border-slate-200 bg-white p-6 shadow-sm">
             <div className="text-center mb-5">
-              <ShieldCheck className="mx-auto mb-2 h-7 w-7 text-indigo-600" aria-hidden="true" />
+              <ShieldCheck className="mx-auto mb-2 h-7 w-7 text-emerald-700" aria-hidden="true" />
               <h2 className="text-xl font-extrabold text-slate-900">Set Your New Password</h2>
               <p className="text-xs text-slate-500 mt-1">
                 Create a permanent password for{' '}
@@ -3018,7 +3157,7 @@ function App() {
                     placeholder="Minimum 8 characters"
                     value={newPasswordInput}
                     onChange={(e) => setNewPasswordInput(e.target.value)}
-                    className="w-full p-3 pr-11 border border-slate-300 rounded-xl focus:border-indigo-500 outline-none"
+                    className="w-full rounded-lg border border-slate-300 p-3 pr-11 outline-none focus:border-emerald-700"
                   />
                   <button
                     type="button"
@@ -3048,7 +3187,7 @@ function App() {
                   placeholder="Re-enter your new password"
                   value={confirmNewPasswordInput}
                   onChange={(e) => setConfirmNewPasswordInput(e.target.value)}
-                  className="w-full p-3 border border-slate-300 rounded-xl focus:border-indigo-500 outline-none"
+                  className="w-full rounded-lg border border-slate-300 p-3 outline-none focus:border-emerald-700"
                 />
               </div>
 
@@ -3067,7 +3206,7 @@ function App() {
                 <button
                   type="submit"
                   disabled={updatingPassword}
-                  className="flex-1 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold transition disabled:opacity-60"
+                  className="flex-1 rounded-lg bg-emerald-700 py-3 font-bold text-white transition hover:bg-emerald-800 disabled:opacity-60"
                 >
                   {updatingPassword ? 'Saving Password...' : 'Save New Password'}
                 </button>
@@ -3084,9 +3223,9 @@ function App() {
         )}
 
         {view === 'shopkeeper' && !session && !isPasswordRecovery && (
-          <div className={`max-w-md mx-auto ${platformSurfaceClass} p-8 shadow-lg mt-4`}>
+          <div className={`mx-auto mt-4 max-w-md ${platformSurfaceClass} p-8`}>
             <div className="text-center mb-6">
-              <ShieldCheck className="mx-auto mb-2 h-7 w-7 text-indigo-600" aria-hidden="true" />
+              <ShieldCheck className="mx-auto mb-2 h-7 w-7 text-emerald-700" aria-hidden="true" />
               <h3 className="text-2xl font-extrabold text-slate-900">
                 {authMode === 'login' ? 'Shopkeeper Login' : 'Register Shopkeeper Account'}
               </h3>
@@ -3117,7 +3256,7 @@ function App() {
                     setAuthEmail(e.target.value);
                     setResetEmailSent(false);
                   }}
-                  className="w-full p-3 border border-slate-300 rounded-xl focus:border-indigo-500 outline-none"
+                  className="w-full rounded-lg border border-slate-300 p-3 outline-none focus:border-emerald-700"
                 />
               </div>
 
@@ -3131,7 +3270,7 @@ function App() {
                       type="button"
                       onClick={handleForgotPassword}
                       disabled={authLoading}
-                      className="text-xs font-bold text-indigo-600 hover:text-indigo-800 hover:underline"
+                      className="text-xs font-bold text-emerald-700 hover:text-emerald-900 hover:underline"
                     >
                       Forgot Password?
                     </button>
@@ -3147,7 +3286,7 @@ function App() {
                     placeholder="Enter your password"
                     value={authPassword}
                     onChange={(e) => setAuthPassword(e.target.value)}
-                    className="w-full p-3 pr-11 border border-slate-300 rounded-xl focus:border-indigo-500 outline-none"
+                    className="w-full rounded-lg border border-slate-300 p-3 pr-11 outline-none focus:border-emerald-700"
                   />
                   <button
                     type="button"
@@ -3174,7 +3313,7 @@ function App() {
               <button
                 type="submit"
                 disabled={authLoading}
-                className={`w-full py-3 bg-emerald-600 hover:bg-emerald-500 text-white font-bold shadow-md disabled:opacity-60 ${platformButtonClass}`}
+                className={`w-full bg-emerald-700 py-3 font-bold text-white hover:bg-emerald-800 disabled:opacity-60 ${platformButtonClass}`}
               >
                 {authLoading
                   ? 'Please wait...'
@@ -3192,7 +3331,7 @@ function App() {
                   setAuthError('');
                   setResetEmailSent(false);
                 }}
-                className="text-xs font-bold text-indigo-600 hover:underline"
+                className="text-xs font-bold text-emerald-700 hover:underline"
               >
                 {authMode === 'login'
                   ? "Don't have a shopkeeper account? Register your Dukaan"
@@ -3203,11 +3342,11 @@ function App() {
         )}
 
         {view === 'shopkeeper' && session && dbConnected && !ownedStore && !isPasswordRecovery && (
-          <div className="max-w-lg mx-auto bg-white rounded-2xl p-8 border border-slate-200 shadow-lg mt-4">
+          <div className="mx-auto mt-4 max-w-lg rounded-lg border border-slate-200 bg-white p-8 shadow-sm">
             <div className="flex justify-between items-center mb-4">
               <div>
                 <h3 className="flex items-center gap-2 text-xl font-extrabold text-slate-900">
-                  <Store className="h-5 w-5 text-indigo-600" aria-hidden="true" />
+                  <Store className="h-5 w-5 text-emerald-700" aria-hidden="true" />
                   Register Your Dukaan
                 </h3>
                 <p className="text-xs text-slate-500">Signed in as {session.user.email}</p>
@@ -3232,7 +3371,7 @@ function App() {
                   placeholder="e.g. Patel Kirana & General Store"
                   value={newStoreName}
                   onChange={(e) => setNewStoreName(e.target.value)}
-                  className="w-full p-3 border rounded-xl outline-none focus:border-indigo-500"
+                  className="w-full rounded-lg border border-slate-300 p-3 outline-none focus:border-emerald-700"
                 />
               </div>
 
@@ -3244,7 +3383,7 @@ function App() {
                   <select
                     value={newStoreArea}
                     onChange={(e) => setNewStoreArea(e.target.value)}
-                    className="w-full p-3 border rounded-xl outline-none focus:border-indigo-500"
+                    className="w-full rounded-lg border border-slate-300 p-3 outline-none focus:border-emerald-700"
                   >
                     <option value="Waghodia Road">Waghodia Road</option>
                     <option value="Somatalav">Somatalav</option>
@@ -3266,7 +3405,7 @@ function App() {
                     placeholder="9825012345"
                     value={newStorePhone}
                     onChange={(e) => setNewStorePhone(e.target.value)}
-                    className="w-full p-3 border rounded-xl outline-none focus:border-indigo-500"
+                    className="w-full rounded-lg border border-slate-300 p-3 outline-none focus:border-emerald-700"
                   />
                 </div>
               </div>
@@ -3281,14 +3420,14 @@ function App() {
                   placeholder="Near Somatalav Char Rasta, Vadodara"
                   value={newStoreAddress}
                   onChange={(e) => setNewStoreAddress(e.target.value)}
-                  className="w-full p-3 border rounded-xl outline-none focus:border-indigo-500"
+                  className="w-full rounded-lg border border-slate-300 p-3 outline-none focus:border-emerald-700"
                 />
               </div>
 
               <button
                 type="submit"
                 disabled={creatingStore}
-                className={`w-full py-3 bg-indigo-600 hover:bg-indigo-500 text-white font-bold shadow-md ${platformButtonClass}`}
+                className={`w-full bg-emerald-700 py-3 font-bold text-white hover:bg-emerald-800 ${platformButtonClass}`}
               >
                 {creatingStore ? 'Creating Store...' : 'Launch My Shopkeeper Dashboard'}
               </button>
@@ -3316,7 +3455,7 @@ function App() {
                     setConfirmNewPasswordInput('');
                     setIsPasswordRecovery(true);
                   }}
-                  className="px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs font-bold"
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                 >
                   <span className="inline-flex items-center gap-1.5">
                     <KeyRound className="h-4 w-4" aria-hidden="true" />
@@ -3335,7 +3474,7 @@ function App() {
 
             <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
               <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm text-center">
-                <div className="text-2xl font-extrabold text-indigo-600">{shopkeeperItems.length}</div>
+                <div className="text-2xl font-extrabold text-slate-900">{shopkeeperItems.length}</div>
                 <div className="text-xs text-slate-400 font-bold uppercase">Catalog Items</div>
               </div>
               <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm text-center">
@@ -3345,13 +3484,13 @@ function App() {
                 <div className="text-xs text-slate-400 font-bold uppercase">In Stock</div>
               </div>
               <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm text-center">
-                <div className="text-2xl font-extrabold text-purple-600">
+                <div className="text-2xl font-extrabold text-amber-700">
                   {ownedStore?.rating || '5.0'}
                 </div>
                 <div className="text-xs text-slate-400 font-bold uppercase">Store Rating</div>
               </div>
               <div className="bg-white p-4 rounded-xl border border-rose-200 bg-rose-50/50 shadow-sm text-center">
-                <div className="text-2xl font-extrabold text-rose-600">₹{totalKhataBalance}</div>
+                <div className="text-2xl font-extrabold text-rose-600">{formatCurrency(totalKhataBalance)}</div>
                 <div className="text-xs text-rose-500 font-bold uppercase">Total Udhaar</div>
               </div>
             </div>
@@ -3370,7 +3509,7 @@ function App() {
                 <button
                   type="button"
                   onClick={() => startVoiceRecognition('shopkeeper')}
-                  className="bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold px-3 py-2 rounded-lg"
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                 >
                   <span className="inline-flex items-center gap-1.5">
                     <Mic className="h-4 w-4" aria-hidden="true" />
@@ -3380,7 +3519,7 @@ function App() {
               </div>
 
               {lowStockItems.length > 0 && (
-                <div className="mt-4 rounded-2xl border border-rose-200 bg-rose-50 p-5 shadow-sm">
+                <div className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-5 shadow-sm">
                   <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                     <h3 className="text-lg font-extrabold text-rose-800">
                       <span className="inline-flex items-center gap-1.5">
@@ -3404,7 +3543,7 @@ function App() {
                           <div>
                             <div className="text-sm font-bold text-slate-800">{item.name}</div>
                             <div className="text-xs text-slate-500">
-                              Current: {Number(item.stock_qty) || 0} × {item.unit || 'unit'}
+                              Current: {formatQuantityUnit(Number(item.stock_qty) || 0, item.unit)}
                             </div>
                           </div>
                           <label className="flex flex-col gap-1 text-[11px] font-semibold text-slate-600">
@@ -3444,7 +3583,7 @@ function App() {
                     <button
                       type="button"
                       onClick={sendWholesaleRestock}
-                      className="rounded-xl bg-rose-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-rose-500"
+                      className="rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                     >
                       <span className="inline-flex items-center gap-1.5">
                         <MessageCircle className="h-4 w-4" aria-hidden="true" />
@@ -3492,19 +3631,22 @@ function App() {
                   <div className="flex items-end gap-2">
                     <label className="flex min-w-0 flex-1 flex-col gap-1 text-[11px] font-semibold text-slate-600">
                       Unit
-                      <input
-                        type="text"
-                        minLength={1}
-                        maxLength={32}
+                      <select
                         value={newItemUnit}
                         onChange={(e) => setNewItemUnit(e.target.value)}
-                        className="w-full p-2.5 text-sm font-normal text-slate-900 border rounded-xl focus:border-emerald-500 outline-none"
-                      />
+                        className="w-full rounded-lg border border-slate-300 p-2.5 text-sm font-normal text-slate-900 outline-none focus:border-emerald-700"
+                      >
+                        {['kg', 'g', 'L', 'ml', 'pack', 'piece', 'dozen'].map((unit) => (
+                          <option key={unit} value={unit}>
+                            {unit}
+                          </option>
+                        ))}
+                      </select>
                     </label>
                     <button
                       type="submit"
                       disabled={uploadingItem}
-                      className={`flex-1 px-4 py-2 bg-indigo-600 text-white font-bold hover:bg-indigo-500 disabled:opacity-60 ${platformButtonClass}`}
+                      className={`flex-1 bg-emerald-700 px-4 py-2 font-bold text-white hover:bg-emerald-800 disabled:opacity-60 ${platformButtonClass}`}
                     >
                       {uploadingItem ? 'Saving...' : '+ Add'}
                     </button>
@@ -3521,7 +3663,7 @@ function App() {
                         key={mp.id}
                         type="button"
                         onClick={() => handleSelectMasterSuggestion(mp)}
-                        className="flex items-center gap-1.5 bg-white border border-indigo-200 hover:border-indigo-500 px-2.5 py-1 rounded-lg text-xs font-semibold text-slate-800 shadow-sm"
+                        className="flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-800 hover:border-emerald-700"
                       >
                         <img
                           src={mp.image_url || getFallbackProductSvg(mp.canonical_name)}
@@ -3551,7 +3693,7 @@ function App() {
                         Photo and Hindi/Gujarati/Hinglish names are already linked
                       </span>
                     </span>
-                    <label className="text-xs font-bold text-indigo-700 hover:underline cursor-pointer">
+                    <label className="cursor-pointer text-xs font-bold text-emerald-700 hover:underline">
                       <span className="inline-flex items-center gap-1.5">
                         <Camera className="h-4 w-4" aria-hidden="true" />
                         Replace Photo
@@ -3567,8 +3709,8 @@ function App() {
                 )}
 
                 {newItemInput.trim().length >= 2 && !hasRealCatalogPhoto && (
-                  <div className="flex flex-wrap items-center gap-3 bg-indigo-50/70 border border-indigo-200 p-3 rounded-xl">
-                    <label className="bg-white border border-indigo-300 hover:border-indigo-500 text-indigo-700 text-xs font-bold px-3 py-2 rounded-lg cursor-pointer shadow-sm">
+                  <div className="flex flex-wrap items-center gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3">
+                    <label className="cursor-pointer rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:border-emerald-700">
                       <Camera className="mr-1 inline h-4 w-4" aria-hidden="true" />
                       {newItemPhotoFile
                         ? 'Change Photo'
@@ -3602,7 +3744,7 @@ function App() {
                     <div>
                       <div className="font-bold text-sm text-slate-800">{item.name}</div>
                       <div className="text-xs text-slate-500">
-                          ₹{item.price} / {item.unit}
+                        {formatCurrency(item.price)} / {formatQuantityUnit(1, item.unit)}
                       </div>
                     </div>
                       <div className="flex flex-col items-end gap-1.5">
@@ -3617,7 +3759,7 @@ function App() {
                             −
                           </button>
                           <span className="min-w-16 text-center text-xs font-bold text-slate-700">
-                            {getStockQuantity(item)} × {item.unit || 'unit'}
+                            {formatQuantityUnit(getStockQuantity(item), item.unit)}
                           </span>
                           <button
                             type="button"
@@ -3644,7 +3786,7 @@ function App() {
             </div>
 
             {customerOrders.length > 0 && (
-              <div className="bg-white border border-amber-200 rounded-2xl p-5 shadow-sm">
+              <div className="rounded-lg border border-slate-200 bg-white p-5 shadow-sm">
                 <div className="mb-4">
                   <h3 className="text-lg font-extrabold text-slate-900">
                     Customer WhatsApp Orders
@@ -3675,7 +3817,7 @@ function App() {
                               .map((item) => `${item.qty} × ${item.name} (${item.unit})`)
                               .join(', ')}
                           </div>
-                          <div className="text-xs text-slate-500">Estimated total: ₹{orderTotal}</div>
+                          <div className="text-xs text-slate-500">Estimated total: {formatCurrency(orderTotal)}</div>
                         </div>
                         <button
                           type="button"
@@ -3694,7 +3836,7 @@ function App() {
               </div>
             )}
 
-            <div className="mt-6 bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
+            <div className="mt-6 rounded-lg border border-slate-200 bg-white p-5 shadow-sm">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
                 <div>
                   <h3 className="text-lg font-extrabold text-slate-900">
@@ -3711,7 +3853,7 @@ function App() {
                     onClick={() => setDemandAnalyticsTab('store')}
                     className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${
                       demandAnalyticsTab === 'store'
-                        ? 'bg-indigo-600 text-white shadow-sm'
+                        ? 'bg-emerald-700 text-white shadow-sm'
                         : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
@@ -3723,7 +3865,7 @@ function App() {
                     onClick={() => setDemandAnalyticsTab('area')}
                     className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${
                       demandAnalyticsTab === 'area'
-                        ? 'bg-indigo-600 text-white shadow-sm'
+                        ? 'bg-emerald-700 text-white shadow-sm'
                         : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
@@ -3759,7 +3901,7 @@ function App() {
                             <span className="font-extrabold text-sm text-slate-900">
                               {row.itemName}
                             </span>
-                            <span className="ml-2 inline-flex whitespace-nowrap text-xs font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-full">
+                            <span className="ml-2 inline-flex whitespace-nowrap rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-xs font-bold text-emerald-800">
                               Total Demand: {row.totalQty} {row.unit}
                             </span>
                             <p className="mt-1 text-xs text-slate-500">
@@ -3785,7 +3927,7 @@ function App() {
 
                         <div className="w-full h-3 bg-slate-200 rounded-full overflow-hidden">
                           <div
-                            className="h-full bg-gradient-to-r from-indigo-500 to-emerald-500 rounded-full transition-all duration-500"
+                            className="h-full rounded-full bg-emerald-700 transition-all duration-500"
                             style={{ width: `${widthPercent}%` }}
                           />
                         </div>
@@ -3796,8 +3938,8 @@ function App() {
               )}
             </div>
 
-            <div className="bg-gradient-to-br from-amber-50 to-orange-50 rounded-2xl p-6 border-2 border-amber-200 shadow-md">
-              <h3 className="flex items-center gap-2 text-xl font-bold text-amber-900">
+            <div className="rounded-lg border border-slate-200 bg-white p-6 shadow-sm">
+              <h3 className="flex items-center gap-2 text-xl font-bold text-slate-900">
                 <BookOpen className="h-5 w-5" aria-hidden="true" />
                 Digital Khata Ledger
               </h3>
@@ -3911,7 +4053,7 @@ function App() {
                   </div>
                   <button
                     type="submit"
-                    className="px-4 py-2 bg-amber-600 text-white rounded-lg font-bold hover:bg-amber-500"
+                    className="rounded-lg bg-emerald-700 px-4 py-2 font-bold text-white hover:bg-emerald-800"
                   >
                     Add Customer
                   </button>
@@ -3932,7 +4074,7 @@ function App() {
                     <option value="">Select customer...</option>
                     {khataCustomers.map((cust) => (
                       <option key={cust.id} value={cust.id}>
-                        {cust.name} (₹{cust.balance})
+                        {cust.name} ({formatCurrency(cust.balance)})
                       </option>
                     ))}
                   </select>
@@ -3946,7 +4088,7 @@ function App() {
                   <button
                     type="button"
                     onClick={() => handleUpdateBalance('add')}
-                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-rose-500 text-white rounded-lg font-bold hover:bg-rose-600"
+                    className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-700 px-4 py-2 font-bold text-white hover:bg-emerald-800"
                   >
                     <HandCoins className="h-4 w-4" aria-hidden="true" />
                     Give Udhaar
@@ -3954,7 +4096,7 @@ function App() {
                   <button
                     type="button"
                     onClick={() => handleUpdateBalance('subtract')}
-                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-emerald-600 text-white rounded-lg font-bold hover:bg-emerald-500"
+                    className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 font-semibold text-slate-700 hover:bg-slate-50"
                   >
                     <Banknote className="h-4 w-4" aria-hidden="true" />
                     Receive Cash
@@ -4001,7 +4143,7 @@ function App() {
                                     [otpKey]: !isPhoneEditorOpen
                                   }))
                                 }
-                                className="ml-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-semibold text-indigo-700 hover:bg-indigo-100"
+                                className="ml-1 rounded-md border border-slate-300 bg-white px-2 py-0.5 font-semibold text-slate-700 hover:bg-slate-50"
                               >
                                 {isPhoneEditorOpen ? 'Close' : 'Verify / Edit'}
                               </button>
@@ -4087,7 +4229,9 @@ function App() {
                             )}
                         </div>
                         <div className="shrink-0 text-right">
-                          <p className="text-lg font-extrabold text-amber-700">₹{cust.balance}</p>
+                          <p className="text-lg font-extrabold text-amber-700">
+                            {formatCurrency(cust.balance)}
+                          </p>
                           <p className="text-[11px] text-slate-400">Outstanding</p>
                         </div>
                       </div>
@@ -4103,7 +4247,7 @@ function App() {
                         <button
                           type="button"
                           onClick={() => handlePrintKhataReceipt(cust)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-800 hover:bg-amber-100"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                         >
                           <Receipt className="h-4 w-4" aria-hidden="true" />
                           Receipt
@@ -4118,19 +4262,69 @@ function App() {
         )}
       </main>
 
+      {scannerOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setScannerOpen(false);
+          }}
+        >
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="slip-scanner-title"
+            className="w-full max-w-md rounded-lg border border-slate-200 bg-white p-5 shadow-xl"
+          >
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h2 id="slip-scanner-title" className="text-lg font-bold text-slate-900">
+                  Scan handwritten list
+                </h2>
+                <p className="mt-1 text-sm text-slate-600">
+                  Choose a clear photo of your shopping list to find matching store stock.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close slip scanner"
+                onClick={() => setScannerOpen(false)}
+                className="rounded-md border border-slate-300 px-2 py-1 text-sm text-slate-600 hover:bg-slate-50"
+              >
+                Close
+              </button>
+            </div>
+            <div className="mt-5 flex flex-wrap gap-2">
+              <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50">
+                <Camera className="h-4 w-4" aria-hidden="true" />
+                {ocrLoading ? 'Reading list...' : 'Choose photo'}
+                <input
+                  type="file"
+                  accept="image/*"
+                  onChange={handleImageUpload}
+                  className="sr-only"
+                />
+              </label>
+              <button
+                type="button"
+                onClick={() => setScannerOpen(false)}
+                className="rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
       <nav
         aria-label="Main navigation"
-        className={`fixed bottom-0 left-1/2 z-40 flex w-full max-w-xl -translate-x-1/2 justify-around border-t px-3 pt-2 shadow-lg md:bottom-4 md:rounded-2xl md:border ${
-          isApple
-            ? 'bg-white/85 backdrop-blur-xl border-slate-200/80'
-            : 'bg-white border-slate-200'
-        }`}
+        className="fixed bottom-0 left-1/2 z-40 flex w-full -translate-x-1/2 justify-around border-t border-slate-200 bg-white px-3 pt-2 shadow-lg md:hidden"
         style={{ paddingBottom: 'calc(env(safe-area-inset-bottom) + 0.75rem)' }}
       >
           {[
+            { id: 'home', label: 'Home', icon: Home },
             { id: 'customer', label: 'Find Items', icon: Search },
-            { id: 'shopkeeper', label: 'My Dukaan', icon: Store },
-            { id: 'home', label: 'Home', icon: Home }
+            { id: 'shopkeeper', label: 'My Dukaan', icon: Store }
           ].map((item) => {
             const active = view === item.id;
             const Icon = item.icon;
@@ -4141,18 +4335,10 @@ function App() {
                 onClick={() => setView(item.id)}
                 aria-current={active ? 'page' : undefined}
                 className={`flex min-w-0 flex-1 flex-col items-center justify-center gap-1 py-1 text-[11px] font-semibold ${
-                  active ? 'text-indigo-700' : 'text-slate-500'
+                  active ? 'text-emerald-800' : 'text-slate-500'
                 }`}
               >
-                <span
-                  className={`min-w-[4.5rem] rounded-full px-4 py-1 ${
-                    isAndroid && active
-                      ? 'bg-indigo-100'
-                      : isApple && active
-                      ? 'bg-white/60'
-                      : ''
-                  }`}
-                >
+                <span className="min-w-[4.5rem] px-4 py-1">
                   <Icon className="mx-auto h-5 w-5" aria-hidden="true" />
                 </span>
                 <span>{item.label}</span>
