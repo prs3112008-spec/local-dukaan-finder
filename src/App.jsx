@@ -113,7 +113,7 @@ function normalizeInventoryUnit(value) {
 
 function formatQuantityUnit(quantity, unit) {
   const count = Number(quantity) || 0;
-  const cleanUnit = String(unit || 'unit').trim();
+  const cleanUnit = String(unit || 'unit').trim().replace(/^1\s+/i, '');
   const measuredUnit = cleanUnit.match(/^(\d+(?:\.\d+)?)\s*(kg|g|l|ml)$/i);
   if (measuredUnit) {
     const [, amount, measure] = measuredUnit;
@@ -133,6 +133,15 @@ function formatQuantityUnit(quantity, unit) {
       ? 'pieces'
       : cleanUnit;
   return `${count} ${label}`;
+}
+
+function formatUnitLabel(unit) {
+  const cleanUnit = String(unit || 'unit').trim().replace(/^1\s+/i, '');
+  const measuredUnit = cleanUnit.match(/^(\d+(?:\.\d+)?)\s*(kg|g|l|ml)$/i);
+  if (!measuredUnit) return cleanUnit;
+  const [, amount, measure] = measuredUnit;
+  const label = measure.toLowerCase() === 'l' ? 'L' : measure.toLowerCase();
+  return `${Number(amount)} ${label}`;
 }
 
 function computeStockStatus(qty, lowThreshold = 3) {
@@ -2451,10 +2460,20 @@ function App() {
             </button>
             <button
               type="button"
-              onClick={() => setView('shopkeeper')}
-              className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 sm:px-3 sm:text-xs"
+              onClick={() => {
+                if (session && view === 'shopkeeper') {
+                  void handleLogout();
+                } else {
+                  setView('shopkeeper');
+                }
+              }}
+              className="whitespace-nowrap rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-[10px] font-semibold text-slate-700 hover:bg-slate-50 sm:text-xs"
             >
-              {session ? 'My Dukaan' : <><span className="sm:hidden">Login</span><span className="hidden sm:inline">Shopkeeper Login</span></>}
+              {session
+                ? view === 'shopkeeper'
+                  ? 'Sign Out'
+                  : ownedStore?.name || 'Dashboard'
+                : 'Shopkeeper Login'}
             </button>
           </div>
         </div>
@@ -2598,7 +2617,10 @@ function App() {
                   >
                     <span className="block font-bold text-slate-900">{store.name}</span>
                     <span className="mt-1 block text-xs text-slate-600">
-                      {store.items.length} items listed · {store.area}
+                      {store.items.length === 1
+                        ? '1 item listed'
+                        : `${store.items.length} items listed`}{' '}
+                      · {store.area}
                     </span>
                     <span className="mt-3 flex flex-wrap gap-1.5">
                       <span className="rounded-full bg-emerald-50 px-2 py-1 text-[10px] font-semibold text-emerald-800">
@@ -3744,7 +3766,7 @@ function App() {
                     <div>
                       <div className="font-bold text-sm text-slate-800">{item.name}</div>
                       <div className="text-xs text-slate-500">
-                        {formatCurrency(item.price)} / {formatQuantityUnit(1, item.unit)}
+                        {formatCurrency(item.price)} / {formatUnitLabel(item.unit)}
                       </div>
                     </div>
                       <div className="flex flex-col items-end gap-1.5">
