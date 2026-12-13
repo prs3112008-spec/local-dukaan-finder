@@ -1,0 +1,37 @@
+name: ShipCheck Readiness Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  shipcheck-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run ShipCheck Pre-Launch Audit
+        env:
+          SHIPCHECK_API_KEY: ${{ secrets.SHIPCHECK_API_KEY }}
+        run: |
+          if [ -z "$SHIPCHECK_API_KEY" ]; then
+            echo "Error: SHIPCHECK_API_KEY repository secret is not set."
+            exit 1
+          fi
+
+          RESPONSE=$(curl -sS -w "\n%{http_code}" -X POST "https://shipcheck-api.onrender.com/api/scans/run" \
+            -H "Authorization: Bearer $SHIPCHECK_API_KEY" \
+            -H "Content-Type: application/json" \
+            -d '{"project_name":"Local Dukaan Finder","min_score":80,"fail_on_gate":true,"repo_url":"https://github.com/prs3112008-spec/local-dukaan-finder","live_url":"https://local-dukaan-finder.vercel.app"}')
+
+          HTTP_STATUS=$(echo "$RESPONSE" | tail -n1)
+          BODY=$(echo "$RESPONSE" | sed '$d')
+
+          echo "HTTP Status: $HTTP_STATUS"
+          echo "$BODY"
+
+          if [ "$HTTP_STATUS" -ge 400 ]; then
+            echo "ShipCheck quality gate failed!"
+            exit 1
+          fi
