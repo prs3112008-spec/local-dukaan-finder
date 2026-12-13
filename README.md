@@ -1,3 +1,5 @@
+[![ShipCheck Readiness](https://shipcheck-api.onrender.com/api/public/badge/3f0f286de1a04555ba67bdc4694da552.svg)](https://shipcheck-sigma.vercel.app/report/3f0f286de1a04555ba67bdc4694da552)
+
 # Local Dukaan Finder
 
 **A neighborhood shopping companion for Vadodara:** find everyday essentials at nearby kirana stores, check availability, and send an order directly to the shop.
